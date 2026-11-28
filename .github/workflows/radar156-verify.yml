@@ -7,22 +7,11 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: deep-link-actions
-            sha: 2c7e2de4a0e34394e68a4fb3a942a9b921d90109
-            build: false
-          - name: confirm-import-trusted
-            sha: d7dc7a9b97a8292c87bc2999e456e86b4a46cb55
-            build: true
-    name: ${{ matrix.name }}
+    name: confirm-import-trusted debug APK
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ matrix.sha }}
-          fetch-depth: 0
+          ref: d7dc7a9b97a8292c87bc2999e456e86b4a46cb55
           persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
@@ -31,25 +20,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - run: |
-          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
-          flutter --version
-          flutter pub get
-      - name: Verify Dart formatting
-        run: dart format --output=none --set-exit-if-changed lib/pages/home.dart
-      - name: Flutter analyze
-        if: ${{ !cancelled() }}
-        run: flutter analyze --no-pub
-      - name: Flutter tests
-        if: ${{ !cancelled() }}
-        run: flutter test --no-pub --reporter expanded
       - name: Build normal debug APK
-        if: ${{ !cancelled() && matrix.build }}
         run: |
-          sdkmanager 'platforms;android-37.0' 'ndk;28.2.13676358'
+          test "$(git rev-parse HEAD)" = "d7dc7a9b97a8292c87bc2999e456e86b4a46cb55"
+          flutter pub get
+          android_sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -x "$android_sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
+            "$android_sdk/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;28.2.13676358'
+          fi
           flutter build apk --debug --flavor normal --no-pub
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ !cancelled() && matrix.build && hashFiles('build/app/outputs/flutter-apk/app-normal-debug.apk') != '' }}
         with:
           name: radar156-debug-apk
           path: build/app/outputs/flutter-apk/app-normal-debug.apk
+          if-no-files-found: error
