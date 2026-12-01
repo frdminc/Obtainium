@@ -7,11 +7,11 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    name: confirm-import-trusted validation and debug APK
+    name: sync-upstream-main validation and debug APK
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 173cb1332ef4f2a10ff18c3cea4168948f2fff27
+          ref: af413710af6b4bc17c73253432ffe12a132394a8
           persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
@@ -22,9 +22,9 @@ jobs:
           java-version: '21'
       - name: Format, analyze, test, and build normal debug APK
         run: |
-          test "$(git rev-parse HEAD)" = "173cb1332ef4f2a10ff18c3cea4168948f2fff27"
+          test "$(git rev-parse HEAD)" = "af413710af6b4bc17c73253432ffe12a132394a8"
           flutter pub get
-          dart format --output=none --set-exit-if-changed lib/pages/home.dart
+          dart format --output=none --set-exit-if-changed lib/pages/home.dart lib/providers/fleet_profile_applier.dart lib/providers/headless_result.dart lib/providers/settings_provider.dart
           flutter analyze --no-pub
           flutter test --no-pub --reporter expanded
           android_sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
