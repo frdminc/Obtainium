@@ -7,11 +7,11 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    name: confirm-import-trusted debug APK
+    name: confirm-import-trusted validation and debug APK
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d7dc7a9b97a8292c87bc2999e456e86b4a46cb55
+          ref: 173cb1332ef4f2a10ff18c3cea4168948f2fff27
           persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
@@ -20,10 +20,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Build normal debug APK
+      - name: Format, analyze, test, and build normal debug APK
         run: |
-          test "$(git rev-parse HEAD)" = "d7dc7a9b97a8292c87bc2999e456e86b4a46cb55"
+          test "$(git rev-parse HEAD)" = "173cb1332ef4f2a10ff18c3cea4168948f2fff27"
           flutter pub get
+          dart format --output=none --set-exit-if-changed lib/pages/home.dart
+          flutter analyze --no-pub
+          flutter test --no-pub --reporter expanded
           android_sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           if [ -x "$android_sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
             "$android_sdk/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;28.2.13676358'
