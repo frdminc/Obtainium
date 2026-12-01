@@ -3,11 +3,11 @@
 ## Project
 
 This is a fork of [ImranR98/Obtainium](https://github.com/ImranR98/Obtainium) at
-`github.com/djbclark/Obtainium`. It adds a fleet/headless automation system so that
+`github.com/frdminc/Obtainium`. It adds a fleet/headless automation system so that
 orchestration tools like [stayturgid](https://github.com/djbclark/stayturgid) can
 manage devices without fragile UI automation.
 
-**Latest release:** `v1.6.6` (debug10) — see [GitHub Releases](https://github.com/djbclark/Obtainium/releases)
+**Latest release:** `v1.6.6` (debug10) — see [GitHub Releases](https://github.com/frdminc/Obtainium/releases)
 
 ---
 
@@ -271,15 +271,15 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 flutter build apk --split-per-abi --flavo
 | `android/.../FleetProfileActivity.kt` | 140 | Native entry point; reads JSON, writes result file, returns exit code |
 | `android/.../FleetProfileApplier.kt` | 245 | Kotlin singleton: alias maps, value resolution, `flutter.`-prefixed SharedPreferences writes, `toJson()` |
 | `android/.../AndroidManifest.xml` | 108 | Declares `FleetProfileActivity` with `APPLY_FLEET_PROFILE` + file/content VIEW filters |
-| `android/.../MainActivity.kt` | 119 | Share-to-deep-link bridge + external install method channel (unchanged) |
-| `android/app/build.gradle.kts` | 135 | NDK `29.0.14206865`; no extra deps beyond `desugar_jdk_libs` |
+| `android/.../MainActivity.kt` | 119 | Share-to-deep-link bridge, markTrustedIfPrivileged (com.android.shell check), + external install method channel |
+| `android/app/build.gradle.kts` | 135 | NDK `28.2.13676358` (upstream default); no extra deps beyond `desugar_jdk_libs` |
 | `lib/pages/home.dart` | 930+ | Deep-link router: `handleUpdateLink`, `handleSettingsLink`, `handleProfileLink`, `interpretLink` (appSettings, profile, apps, update, settings) |
 | `lib/providers/fleet_profile_applier.dart` | 340 | Dart applier: async `applyMap` with `grantFirst`, `_resolveValue`, `FleetProfileResult` |
 | `lib/providers/headless_result.dart` | 90 | File + broadcast intent sender |
-| `lib/providers/settings_provider.dart` | 768 | Uses legacy `SharedPreferences.getInstance()` (NOT DataStore); all settings getters/setters. `obtainiumUrl` at line 23 changed to `djbclark/Obtainium` for self-update. |
+| `lib/providers/settings_provider.dart` | 768 | Uses legacy `SharedPreferences.getInstance()` (NOT DataStore); all settings getters/setters. `obtainiumUrl` at line 23 changed to `frdminc/Obtainium` for self-update. |
 | `assets/fleet_profile_default.json` | 12 | Default profile |
 | `docs/FLEET_PROFILE.md` | 270+ | Full docs including scoped storage guidance |
-| `pubspec.yaml` | 94 | Version `1.6.6+2345`; Flutter `>=3.44.0` |
+| `pubspec.yaml` | 94 | Version `1.7.5+2363`; Flutter `>=3.44.0` |
 
 ---
 
@@ -292,7 +292,7 @@ browser links), not fleet-orchestration.
 
 ### PR 1: Deep-link actions for update check, settings, and headless exit
 
-**PR:** [#3071](https://github.com/ImranR98/Obtainium/pull/3071) (draft)
+**PR:** [#3566](https://github.com/ImranR98/Obtainium/pull/3566) (supersedes #3071)
 **Branch:** `pr/deep-link-actions`
 
 **Files:** `lib/pages/home.dart` (~80 lines additive, no existing code changed)
