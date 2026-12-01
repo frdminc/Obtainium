@@ -1,25 +1,44 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:obtainium/components/app_list_tile.dart';
 import 'package:obtainium/components/category_editor.dart';
-import 'package:obtainium/components/generated_form_renderer.dart';
+import 'package:obtainium/pages/app_additional_options.dart';
 import 'package:obtainium/components/ui_widgets.dart';
 import 'package:obtainium/components/app_detail_widgets.dart';
+import 'package:obtainium/theme.dart';
 import 'package:obtainium/providers/apps_provider.dart';
+import 'package:obtainium/utils/format_utils.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
-import 'package:obtainium/custom_errors.dart';
+import 'package:obtainium/utils/update_health.dart';
+import 'package:obtainium/utils/locale_utils.dart';
 import 'package:obtainium/main.dart';
+import 'package:obtainium/utils/nav_helper.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher_string.dart';
+
+/// Whether opening the detail page should resolve the selected APK's size.
+///
+/// The probe makes network requests, so it must follow the same
+/// "check for updates on opening an app detail page" setting as the update
+/// check itself.
+bool shouldProbeDownloadSize({
+  required bool checkUpdateOnDetailPage,
+  required bool hasDownload,
+  required bool updating,
+  required bool areDownloadsRunning,
+}) =>
+    checkUpdateOnDetailPage &&
+    !hasDownload &&
+    !updating &&
+    !areDownloadsRunning;
 
 class AppPage extends StatefulWidget {
   const AppPage({
@@ -44,7 +63,7 @@ class AppPage extends StatefulWidget {
 class _AppPageState extends State<AppPage> {
   late final AppsProvider appsProvider;
   late final SettingsProvider settingsProvider;
-  late final String appId;
+  late String appId;
   bool _initialized = false;
 
   late final SourceProvider _sourceProvider;
@@ -60,20 +79,36 @@ class _AppPageState extends State<AppPage> {
   int? _appCacheSig;
   AppInMemory? _appCache;
 
+  String? _aboutCacheKey;
+  Widget? _aboutCache;
+
   // Best-effort download-size probe for the currently-selected APK URL.
   String? _sizeProbeKey;
   int? _probedDownloadSize;
 
   void _maybeProbeDownloadSize(AppInMemory app) {
-    if (app.app.apkUrls.isEmpty) return;
-    final idx =
+    final int apkIndex =
         (app.app.preferredApkIndex >= 0 &&
             app.app.preferredApkIndex < app.app.apkUrls.length)
         ? app.app.preferredApkIndex
         : 0;
-    final url = app.app.apkUrls[idx].value;
-    if (url.isEmpty || url == 'placeholder') return;
-    final key = '${app.app.id}|$url';
+    final List<String> urls = app.app.apkUrls.isNotEmpty
+        ? splitMultiApkUrl(
+            app.app.apkUrls[apkIndex].value,
+          ).where((u) => u.isNotEmpty && u != 'placeholder').toList()
+        : const [];
+    if (urls.isEmpty) {
+      // Track-only sources resolve the size during update checks.
+      final storedSize = app.app.apkSizeBytes;
+      final key = '${app.app.id}|size';
+      if (key == _sizeProbeKey && _probedDownloadSize == storedSize) return;
+      _sizeProbeKey = key;
+      if (mounted) {
+        setState(() => _probedDownloadSize = storedSize);
+      }
+      return;
+    }
+    final key = '${app.app.id}|${app.app.apkUrls[apkIndex].value}';
     if (key == _sizeProbeKey) return;
     _sizeProbeKey = key;
     _probedDownloadSize = null;
@@ -83,22 +118,37 @@ class _AppPageState extends State<AppPage> {
           app.app.url,
           overrideSource: app.app.overrideSource,
         );
-        final headers = await source.getRequestHeaders(
-          app.app.additionalSettings,
-          url,
-          forAPKDownload: true,
+        // A split set is downloaded in full, so report the combined size.
+        final sizes = await Future.wait(
+          urls.map((url) async {
+            final resolvedUrl = await source.assetUrlPrefetchModifier(
+              url,
+              app.app.url,
+              app.app.additionalSettings,
+            );
+            final headers = await source.getRequestHeaders(
+              app.app.additionalSettings,
+              resolvedUrl,
+              forAPKDownload: true,
+            );
+            return getDownloadSize(
+              resolvedUrl,
+              headers: headers,
+              allowInsecure: app.app.settings.getBool('allowInsecure'),
+              enableCertificatePinning:
+                  settingsProvider.enableCertificatePinning,
+            );
+          }),
         );
-        final size = await getDownloadSize(
-          url,
-          headers: headers,
-          allowInsecure: app.app.settings.getBool('allowInsecure'),
-        );
-        if (mounted && _sizeProbeKey == key && size != null) {
-          setState(() => _probedDownloadSize = size);
+        final knownSizes = sizes.whereType<int>();
+        if (mounted && _sizeProbeKey == key && knownSizes.isNotEmpty) {
+          setState(
+            () => _probedDownloadSize = knownSizes.reduce((a, b) => a + b),
+          );
         }
       } catch (e) {
         // Best-effort only: leave the size unknown when it can't be resolved.
-        unawaited(LogsProvider().add('Size probe failed for $url: $e'));
+        AppLogger.info('Size probe failed: $e');
       }
     }();
   }
@@ -122,6 +172,14 @@ class _AppPageState extends State<AppPage> {
     // UI updates until the WebView has finished loading to avoid
     // predictive-back crashes.
     if (_initialized && oldWidget.appId != widget.appId) {
+      // This state object can be reused for a different app (two-pane layout
+      // and list reuse); keep actions pointed at the currently shown app.
+      appId = widget.appId;
+      prevApp = null;
+      _sizeProbeKey = null;
+      _probedDownloadSize = null;
+      webViewLoaded = false;
+      _webViewError = null;
       _pendingAppIdChange = true;
       if (webViewReady) {
         _pendingAppIdChange = false;
@@ -137,6 +195,7 @@ class _AppPageState extends State<AppPage> {
   }
 
   void onWebViewLoaded() {
+    if (!mounted) return;
     _webViewReady = true;
     if (_pendingAppIdChange) {
       _pendingAppIdChange = false;
@@ -164,7 +223,7 @@ class _AppPageState extends State<AppPage> {
               onWebViewLoaded();
             },
             onWebResourceError: (WebResourceError error) {
-              if (error.isForMainFrame == true) {
+              if (error.isForMainFrame == true && mounted) {
                 setState(() {
                   _webViewError = error.description;
                 });
@@ -191,7 +250,6 @@ class _AppPageState extends State<AppPage> {
   int appSignature(AppInMemory a) {
     final app = a.app;
     return Object.hashAll([
-      a.downloadProgress,
       identityHashCode(a.icon),
       identityHashCode(a.installedInfo),
       app.id,
@@ -210,7 +268,7 @@ class _AppPageState extends State<AppPage> {
       app.apkUrls.length,
       app.otherAssetUrls.length,
       app.preferredApkIndex,
-      jsonEncode(app.additionalSettings),
+      identityHashCode(app.additionalSettings),
     ]);
   }
 
@@ -230,40 +288,16 @@ class _AppPageState extends State<AppPage> {
     return copy;
   }
 
-  Future<void> getUpdate(
-    BuildContext context, {
-    bool resetVersion = false,
-  }) async {
-    try {
-      updating = true;
-      if (mounted) setState(() {});
-      await appsProvider.checkUpdate(appId);
-      if (resetVersion) {
-        final currentAim = appsProvider.apps[appId];
-        if (currentAim != null) {
-          var updatedApp = currentAim.app.copyWith(
-            additionalSettings: Map<String, dynamic>.from(
-              currentAim.app.additionalSettings,
-            )..['versionDetection'] = true,
-          );
-          if (updatedApp.installedVersion != null) {
-            updatedApp = updatedApp.copyWith(
-              installedVersion: updatedApp.latestVersion,
-            );
-          }
-          await appsProvider.saveApps([updatedApp]);
-        }
-      }
-    } catch (err) {
-      if (err is RepositoryRenamedError && context.mounted) {
-        await appsProvider.updatePendingRepoRename(appId, err.newUrl);
-      } else if (context.mounted) {
-        showError(err, context);
-      }
-    } finally {
-      updating = false;
-      if (mounted) setState(() {});
-    }
+  Future<void> getUpdate(BuildContext context, {bool resetVersion = false}) {
+    return refreshAppMetadata(
+      context,
+      appId: appId,
+      resetVersion: resetVersion,
+      onBusyChanged: (busy) {
+        updating = busy;
+        if (mounted) setState(() {});
+      },
+    );
   }
 
   Future<void> showMarkUpdatedDialog(BuildContext context) async {
@@ -271,6 +305,7 @@ class _AppPageState extends State<AppPage> {
       context,
       title: tr('alreadyUpToDateQuestion'),
       confirmText: tr('yesMarkUpdated'),
+      autofocusConfirm: settingsProvider.isTV,
     );
     if (!confirmed) return;
     settingsProvider.selectionClick();
@@ -287,56 +322,8 @@ class _AppPageState extends State<AppPage> {
   Future<Map<String, dynamic>?> showAdditionalOptionsDialog(
     BuildContext context,
     AppInMemory? app,
-  ) async {
-    final s = source;
-    final items = (s?.combinedAppSpecificSettingFormItems ?? []).map((row) {
-      row = row.map((e) {
-        if (app?.app.additionalSettings[e.key] != null) {
-          e.value = app?.app.additionalSettings[e.key];
-        }
-        return e;
-      }).toList();
-      return row;
-    }).toList();
-
-    Map<String, dynamic> values = {};
-    return Navigator.of(context).push<Map<String, dynamic>>(
-      MaterialPageRoute(
-        builder: (ctx) => PopScope<Map<String, dynamic>>(
-          // Leaving the page saves the settings, so there is no Continue button.
-          canPop: false,
-          onPopInvokedWithResult: (didPop, result) {
-            if (didPop) return;
-            Navigator.of(ctx).pop(values);
-          },
-          child: Scaffold(
-            backgroundColor: Theme.of(context).colorScheme.surface,
-            body: CustomScrollView(
-              slivers: [
-                SliverAppBar.large(
-                  pinned: true,
-                  title: Text(
-                    tr('additionalOptsFor', args: [app?.name ?? tr('app')]),
-                  ),
-                ),
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                    child: GeneratedForm(
-                      tileMode: true,
-                      items: items,
-                      onValueChanges: (v, valid, isBuilding) {
-                        values = v;
-                      },
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
+  ) {
+    return showAdditionalOptionsPage(context, source, app);
   }
 
   void handleAdditionalOptionChanges(
@@ -344,61 +331,19 @@ class _AppPageState extends State<AppPage> {
     BuildContext context,
     AppInMemory? app,
   ) {
-    if (app != null && values != null) {
-      final s = source;
-      final Map<String, dynamic> originalSettings = app.app.additionalSettings;
-      app.app = app.app.copyWith(additionalSettings: values);
-      if (s?.enforceTrackOnly == true) {
-        app.app = app.app.copyWith(
-          additionalSettings: Map<String, dynamic>.from(
-            app.app.additionalSettings,
-          )..['trackOnly'] = true,
-        );
-        if (context.mounted) {
-          showMessage(tr('appsFromSourceAreTrackOnly'), context);
-        }
-      }
-      final versionDetectionEnabled =
-          app.app.settings.getBool('versionDetection') &&
-          originalSettings['versionDetection'] != true;
-      final releaseDateVersionEnabled =
-          app.app.settings.getBool('releaseDateAsVersion') &&
-          originalSettings['releaseDateAsVersion'] != true;
-      final releaseDateVersionDisabled =
-          !app.app.settings.getBool('releaseDateAsVersion') &&
-          originalSettings['releaseDateAsVersion'] == true;
-      if (releaseDateVersionEnabled) {
-        if (app.app.releaseDate != null) {
-          final bool isUpdated =
-              app.app.installedVersion == app.app.latestVersion;
-          app.app = app.app.copyWith(
-            latestVersion: app.app.releaseDate!.microsecondsSinceEpoch
-                .toString(),
-          );
-          if (isUpdated) {
-            app.app = app.app.copyWith(installedVersion: app.app.latestVersion);
-          }
-        }
-      } else if (releaseDateVersionDisabled) {
-        app.app = app.app.copyWith(
-          installedVersion:
-              app.installedInfo?.versionName ?? app.app.installedVersion,
-        );
-      }
-      if (versionDetectionEnabled) {
-        app.app = app.app.copyWith(
-          additionalSettings:
-              Map<String, dynamic>.from(app.app.additionalSettings)
-                ..['versionDetection'] = true
-                ..['releaseDateAsVersion'] = false,
-        );
-      }
-      appsProvider.saveApps([app.app]).then((_) {
-        if (context.mounted) {
-          getUpdate(context, resetVersion: versionDetectionEnabled);
-        }
-      });
-    }
+    if (app == null || values == null) return;
+    unawaited(
+      applyAdditionalOptionChanges(
+        context,
+        source,
+        app,
+        values,
+        onBusyChanged: (busy) {
+          updating = busy;
+          if (mounted) setState(() {});
+        },
+      ),
+    );
   }
 
   Future<List<String>> installOrUpdate(
@@ -436,6 +381,13 @@ class _AppPageState extends State<AppPage> {
   void resetInstallStatus(AppInMemory? app) {
     if (app == null) return;
     app.app = app.app.copyWith(installedVersion: null);
+    unawaited(appsProvider.saveApps([app.app]));
+  }
+
+  void toggleAppDisabled(AppInMemory? app) {
+    if (app == null) return;
+    settingsProvider.selectionClick();
+    app.app = app.app.copyWith(disabled: !app.app.disabled);
     unawaited(appsProvider.saveApps([app.app]));
   }
 
@@ -479,7 +431,7 @@ class _AppPageState extends State<AppPage> {
     if (_webViewError != null) {
       return Center(
         child: Padding(
-          padding: const EdgeInsets.all(32),
+          padding: const EdgeInsets.all(AppSpacings.xxl),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -514,19 +466,20 @@ class _AppPageState extends State<AppPage> {
     );
   }
 
-  AppBar _appScreenAppBar() => AppBar(
-    leading: IconButton(
-      icon: Icon(
-        widget.onClose != null ? Icons.close_rounded : Icons.arrow_back,
-      ),
-      onPressed: _closePage,
-    ),
+  AppBar _appScreenAppBar({String? title}) => AppBar(
+    automaticallyImplyLeading: widget.onClose == null,
+    leading: widget.onClose != null
+        ? IconButton(
+            icon: const Icon(Icons.close_rounded),
+            onPressed: _closePage,
+          )
+        : null,
+    title: title == null ? null : Text(title),
   );
 
   Widget _getPrimaryButton(
     BuildContext context,
     AppInMemory? app,
-    AppsProvider appsProvider,
     bool areDownloadsRunning,
   ) {
     final installed = app?.app.installedVersion;
@@ -539,17 +492,35 @@ class _AppPageState extends State<AppPage> {
     final trackOnly = app?.app.settings.getBool('trackOnly') == true;
     return FilledButton.icon(
       onPressed: hasAction ? () => _handleInstallOrUpdate(context, app) : null,
+      autofocus:
+          hasAction &&
+          widget.onClose == null &&
+          context.read<SettingsProvider>().isTV,
       icon: Icon(
         installed == null
             ? Icons.download_outlined
             : Icons.system_update_alt_rounded,
       ),
-      label: Text(
-        installed == null
-            ? (!trackOnly ? tr('install') : tr('markInstalled'))
-            : !trackOnly
-            ? tr('update')
-            : tr('markUpdated'),
+      label: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            installed == null
+                ? (!trackOnly ? tr('install') : tr('markInstalled'))
+                : !trackOnly
+                ? tr('update')
+                : tr('markUpdated'),
+          ),
+          if (_probedDownloadSize != null)
+            Builder(
+              builder: (context) => Text(
+                formatBytes(_probedDownloadSize!),
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: DefaultTextStyle.of(context).style.color,
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -605,6 +576,17 @@ class _AppPageState extends State<AppPage> {
           icon: const Icon(Icons.more_horiz),
           tooltip: tr('more'),
         ),
+      if (app?.app.releaseUrl?.isNotEmpty == true)
+        IconButton(
+          onPressed: () => unawaited(
+            launchUrlString(
+              app!.app.releaseUrl!,
+              mode: LaunchMode.externalApplication,
+            ),
+          ),
+          tooltip: tr('openReleasePage'),
+          icon: const Icon(Icons.open_in_new),
+        ),
       if (app?.app.installedVersion != null &&
           app?.app.installedVersion != app?.app.latestVersion &&
           !isVersionDetectionStandard &&
@@ -623,10 +605,21 @@ class _AppPageState extends State<AppPage> {
           onPressed: updating
               ? null
               : () {
+                  settingsProvider.selectionClick();
                   resetInstallStatus(app);
                 },
           icon: const Icon(Icons.restore_rounded),
           tooltip: tr('resetInstallStatus'),
+        ),
+      if (app != null)
+        IconButton(
+          onPressed: app.downloadProgress != null || updating
+              ? null
+              : () => toggleAppDisabled(app),
+          tooltip: app.app.disabled ? tr('enableApp') : tr('disableApp'),
+          icon: Icon(
+            app.app.disabled ? Icons.play_arrow_rounded : Icons.block_outlined,
+          ),
         ),
       IconButton(
         onPressed: app == null || app.downloadProgress != null || updating
@@ -648,13 +641,15 @@ class _AppPageState extends State<AppPage> {
     bool isFirst,
     bool isLast, {
     required List<Widget> children,
+    EdgeInsetsGeometry? padding,
   }) {
     return SliverToBoxAdapter(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+        padding: AppPaddings.page,
         child: ConnectedCard(
           isFirst: isFirst,
           isLast: isLast,
+          padding: padding ?? AppPaddings.cardInner,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -669,7 +664,7 @@ class _AppPageState extends State<AppPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     return Row(
-      spacing: 12,
+      spacing: AppSpacings.md,
       children: [
         Icon(icon, size: 24, color: cs.onSurfaceVariant),
         Expanded(
@@ -706,13 +701,13 @@ class _AppPageState extends State<AppPage> {
     final appId = app!.app.id;
     final pendingUrl = app.app.pendingRepoRenameUrl!;
     return [
-      const SliverToBoxAdapter(child: SizedBox(height: 20)),
+      const SliverToBoxAdapter(child: SizedBox(height: AppSpacings.sectionGap)),
       SliverToBoxAdapter(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+          padding: AppPaddings.page,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 3,
+            spacing: AppSpacings.connectedGap,
             children: [
               ConnectedCard(
                 isFirst: true,
@@ -736,7 +731,7 @@ class _AppPageState extends State<AppPage> {
                 isFirst: false,
                 isLast: true,
                 child: Row(
-                  spacing: 12,
+                  spacing: AppSpacings.md,
                   children: [
                     Expanded(
                       child: OutlinedButton(
@@ -767,43 +762,19 @@ class _AppPageState extends State<AppPage> {
     ];
   }
 
-  Widget _buildBackButton() {
-    return SliverToBoxAdapter(
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          8,
-          MediaQuery.of(context).padding.top + 8,
-          0,
-          0,
-        ),
-        child: Row(
-          children: [
-            IconButton(
-              onPressed: _closePage,
-              icon: Icon(
-                widget.onClose != null ? Icons.close_rounded : Icons.arrow_back,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildAppIcon(AppInMemory? app) {
     final icon = AppIcon(bytes: app?.icon, size: 56, radius: 14);
     if (app == null || app.installedInfo == null) return icon;
-    return Semantics(
-      button: true,
-      label: app.name,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: () {
-          settingsProvider.lightImpact();
-          packageManager.openApp(app.app.id);
-        },
-        child: icon,
-      ),
+    void openApp() {
+      settingsProvider.lightImpact();
+      packageManager.openApp(app.app.id);
+    }
+
+    return AppIconAction(
+      semanticLabel: tr('openApp', args: [app.name]),
+      onTap: openApp,
+      borderRadius: 14,
+      child: icon,
     );
   }
 
@@ -842,38 +813,45 @@ class _AppPageState extends State<AppPage> {
     );
   }
 
+  String _installedVersionLabel(App? app) {
+    var label = appInstalledVersionText(app);
+    if (app?.installedVersion != app?.latestVersion) {
+      label += '\n${app?.latestVersion} ${tr('latest')}';
+    }
+    return label;
+  }
+
   List<Widget> _buildVersionInfoSections(AppInMemory? app) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final trackOnly = app?.app.settings.getBool('trackOnly') == true;
     final pseudo = app?.app != null && isVersionPseudo(app!.app);
-    final realVersion = app?.installedInfo?.versionName;
     final apkCount = app?.app.apkUrls.length ?? 0;
     final changeLogFn = app != null ? getChangeLogFn(context, app.app) : null;
+    final appData = app?.app;
+    final UpdateHealthConfig? updateHealthConfig =
+        appData == null || appData.disabled
+        ? null
+        : resolveUpdateHealthConfig(
+            appData.additionalSettings,
+            settingsProvider,
+          );
+    final updateHealthReasons = updateHealthConfig == null
+        ? const <UpdateHealthReason>[]
+        : evaluateUpdateHealthReasons(appData!, updateHealthConfig);
+    final updateHealthIgnored =
+        updateHealthConfig != null && isUpdateHealthIgnored(appData!);
     return [
       _buildSection(
         true,
         false,
         children: [
           if (trackOnly) _detailNote(tr('xIsTrackOnly', args: [tr('app')])),
-          if (pseudo)
-            _detailNote(
-              realVersion != null
-                  ? '${tr('pseudoVersionInUse')} (OS installed $realVersion)'
-                  : tr('pseudoVersionInUse'),
-            ),
-          () {
-            String l = appInstalledVersionText(app?.app);
-            final upToDate =
-                app?.app.installedVersion == app?.app.latestVersion;
-            if (!upToDate) {
-              l += '\n${app?.app.latestVersion} ${tr('latest')}';
-            }
-            return Text(
-              l,
-              style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.bold),
-            );
-          }(),
+          if (pseudo) _detailNote(tr('pseudoVersionInUse')),
+          Text(
+            _installedVersionLabel(app?.app),
+            style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.bold),
+          ),
           if (apkCount > 0)
             _detailNote(
               apkCount == 1 ? app!.app.apkUrls[0].key : plural('apk', apkCount),
@@ -883,7 +861,7 @@ class _AppPageState extends State<AppPage> {
               padding: const EdgeInsets.only(top: 4),
               child: InkWell(
                 onTap: changeLogFn,
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(AppRadii.inline),
                 child: Text(
                   app?.app.releaseDate == null
                       ? tr('changes')
@@ -904,9 +882,45 @@ class _AppPageState extends State<AppPage> {
                 ),
               ),
             ),
+          if (updateHealthReasons.isNotEmpty || updateHealthIgnored)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: InkWell(
+                onTap: () => NavHelper.pushUpdateHealthPage(context),
+                borderRadius: BorderRadius.circular(AppRadii.inline),
+                child: Row(
+                  children: [
+                    Icon(
+                      updateHealthIgnored
+                          ? Icons.info_outline
+                          : Icons.warning_amber_rounded,
+                      size: 16,
+                      color: updateHealthIgnored
+                          ? cs.onSurfaceVariant
+                          : cs.error,
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        tr(
+                          updateHealthLinkLabelKey(
+                            ignored: updateHealthIgnored,
+                            reasons: updateHealthReasons,
+                          ),
+                        ),
+                        style: tt.bodyMedium?.copyWith(
+                          color: cs.primary,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
         ],
       ),
-      const SliverToBoxAdapter(child: SizedBox(height: 2)),
+      const SliverToBoxAdapter(child: SizedBox(height: AppSpacings.xs)),
       _buildSection(
         false,
         true,
@@ -948,46 +962,49 @@ class _AppPageState extends State<AppPage> {
   List<Widget> _buildAboutSection(AppInMemory? app) {
     final about = app?.app.additionalSettings['about'];
     if (about is! String || about.isEmpty) return const [];
-    return [
-      const SliverToBoxAdapter(child: SizedBox(height: 20)),
-      _buildSection(
-        true,
-        true,
-        children: [
-          MarkdownBody(
-            data: about,
-            styleSheet: MarkdownStyleSheet(
-              blockquoteDecoration: BoxDecoration(
-                color: Theme.of(context).cardColor,
-              ),
-            ),
-            onTapLink: (text, href, title) {
-              if (href != null) {
-                unawaited(
-                  launchUrlString(href, mode: LaunchMode.externalApplication),
-                );
-              }
-            },
-            extensionSet: md.ExtensionSet(
-              md.ExtensionSet.gitHubFlavored.blockSyntaxes,
-              [
-                md.EmojiSyntax(),
-                ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
-              ],
+    // Reuse the built MarkdownBody while the content is unchanged: returning
+    // the identical widget instance lets Flutter skip re-parsing it on every
+    // rebuild (download ticks, probes, etc.).
+    if (_aboutCacheKey != about || _aboutCache == null) {
+      _aboutCacheKey = about;
+      _aboutCache = LegacyMaterialBridge(
+        child: MarkdownBody(
+          data: about,
+          styleSheet: MarkdownStyleSheet(
+            blockquoteDecoration: BoxDecoration(
+              color: Theme.of(context).cardColor,
             ),
           ),
-        ],
-      ),
+          onTapLink: (text, href, title) {
+            if (href != null) {
+              unawaited(
+                launchUrlString(href, mode: LaunchMode.externalApplication),
+              );
+            }
+          },
+          extensionSet: md.ExtensionSet(
+            md.ExtensionSet.gitHubFlavored.blockSyntaxes,
+            [
+              md.EmojiSyntax(),
+              ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
+            ],
+          ),
+        ),
+      );
+    }
+    return [
+      const SliverToBoxAdapter(child: SizedBox(height: AppSpacings.sectionGap)),
+      _buildSection(true, true, children: [_aboutCache!]),
     ];
   }
 
   List<Widget> _buildSourceInfoSections(
     AppInMemory? app,
     AppsProvider appsProvider,
-    SettingsProvider settingsProvider,
     bool certs,
     bool hasAssets,
   ) {
+    final theme = Theme.of(context);
     final widgets = <Widget>[
       _buildSection(
         true,
@@ -1009,8 +1026,8 @@ class _AppPageState extends State<AppPage> {
           const SizedBox(height: 4),
           Text(
             app?.app.id ?? '',
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
         ],
@@ -1019,7 +1036,7 @@ class _AppPageState extends State<AppPage> {
     if (certs) {
       final a = app!;
       widgets.addAll([
-        const SliverToBoxAdapter(child: SizedBox(height: 2)),
+        const SliverToBoxAdapter(child: SizedBox(height: AppSpacings.xs)),
         _buildSection(
           false,
           !hasAssets,
@@ -1027,8 +1044,8 @@ class _AppPageState extends State<AppPage> {
             Text(
               '${plural('certificateHash', a.certificateHashes.length)}'
               '${a.hasMultipleSigners ? " (${tr('multipleSigners')})" : ""}',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
             ...a.certificateHashes.map(
@@ -1040,10 +1057,7 @@ class _AppPageState extends State<AppPage> {
                   },
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Text(
-                      h,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
+                    child: Text(h, style: theme.textTheme.bodySmall),
                   ),
                 ),
               ),
@@ -1054,14 +1068,14 @@ class _AppPageState extends State<AppPage> {
     }
     if (hasAssets) {
       widgets.addAll([
-        const SliverToBoxAdapter(child: SizedBox(height: 2)),
+        const SliverToBoxAdapter(child: SizedBox(height: AppSpacings.xs)),
         _buildSection(
           false,
           true,
+          padding: const EdgeInsets.all(0),
           children: [
             Center(
-              child: HighlightableButton(
-                highlight: settingsProvider.highlightTouchTargets,
+              child: TextButton.icon(
                 onPressed: app?.app == null || updating
                     ? null
                     : () async {
@@ -1099,6 +1113,9 @@ class _AppPageState extends State<AppPage> {
         CategorySelector(
           alignment: WrapAlignment.start,
           selected: app?.app.categories.toSet() ?? {},
+          onManage: context.read<SettingsProvider>().isTV
+              ? () => showCategoryManagerDialog(context)
+              : null,
           onChanged: (categories) {
             if (app != null) {
               app.app = app.app.copyWith(categories: categories.toList());
@@ -1124,40 +1141,9 @@ class _AppPageState extends State<AppPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Row(
-          children: [
-            ..._getSecondaryActions(
-              context,
-              app,
-              source,
-              appsProvider,
-              settingsProvider,
-              showAppWebpageFinal,
-              isVersionDetectionStandard,
-              trackOnly,
-            ),
-            const Spacer(),
-            _getPrimaryButton(context, app, appsProvider, areDownloadsRunning),
-          ],
-        ),
-        Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Opacity(
-            opacity: app?.downloadProgress == null &&
-                    _probedDownloadSize != null
-                ? 1.0
-                : 0.0,
-            child: Text(
-              _probedDownloadSize != null
-                  ? '${tr('downloadSize')}: ${formatBytes(_probedDownloadSize!)}'
-                  : '-',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-        ),
         if (app?.downloadProgress != null)
           Padding(
-            padding: const EdgeInsets.only(top: 12),
+            padding: const EdgeInsets.only(bottom: 8),
             child: Row(
               children: [
                 Expanded(
@@ -1176,7 +1162,7 @@ class _AppPageState extends State<AppPage> {
                   ),
                 ),
                 if (app.downloadProgress! >= 0) ...[
-                  const SizedBox(width: 8),
+                  const SizedBox(width: AppSpacings.elementGap),
                   DownloadCancelButton(
                     onPressed: () => appsProvider.cancelDownload(widget.appId),
                   ),
@@ -1197,6 +1183,32 @@ class _AppPageState extends State<AppPage> {
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ),
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: _getSecondaryActions(
+                      context,
+                      app,
+                      source,
+                      appsProvider,
+                      settingsProvider,
+                      showAppWebpageFinal,
+                      isVersionDetectionStandard,
+                      trackOnly,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppSpacings.elementGap),
+              _getPrimaryButton(context, app, areDownloadsRunning),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -1213,6 +1225,9 @@ class _AppPageState extends State<AppPage> {
     final bool areDownloadsRunning = context.select<AppsProvider, bool>(
       (p) => p.areDownloadsRunning(),
     );
+    // Subscribe to this app's download progress so the page rebuilds as it
+    // changes: DownloadState.progress is a ValueNotifier and does not notify
+    // the provider's listeners.
     context.select<AppsProvider, double?>(
       (p) => p.apps[widget.appId]?.downloadProgress,
     );
@@ -1220,8 +1235,18 @@ class _AppPageState extends State<AppPage> {
     final AppInMemory? app = cachedApp(
       context.select<AppsProvider, AppInMemory?>((p) => p.apps[widget.appId]),
     );
-    if (app != null && app.downloadProgress == null) {
-      _maybeProbeDownloadSize(app);
+    if (app != null &&
+        shouldProbeDownloadSize(
+          checkUpdateOnDetailPage: settingsProvider.checkUpdateOnDetailPage,
+          hasDownload: app.downloadProgress != null,
+          updating: updating,
+          areDownloadsRunning: areDownloadsRunning,
+        )) {
+      // Probe from a post-frame callback: build must stay side-effect free, and
+      // the key guard inside makes repeat scheduling a cheap no-op.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeProbeDownloadSize(app);
+      });
     }
     final source = this.source;
 
@@ -1245,20 +1270,16 @@ class _AppPageState extends State<AppPage> {
         app?.app.otherAssetUrls.isNotEmpty == true;
 
     return Scaffold(
-      appBar: showAppWebpageFinal ? _appScreenAppBar() : null,
+      appBar: _appScreenAppBar(title: app?.name ?? tr('app')),
       floatingActionButton: showAppWebpageFinal
           ? FloatingActionButton(
+              heroTag: null,
               onPressed: () {
                 settingsProvider.selectionClick();
-                Navigator.push(
+                NavHelper.pushAppPage(
                   context,
-                  MaterialPageRoute(
-                    builder: (_) => AppPage(
-                      appId: widget.appId,
-                      showOppositeOfPreferredView: true,
-                      onClose: widget.onClose,
-                    ),
-                  ),
+                  widget.appId,
+                  showOppositeOfPreferredView: true,
                 );
               },
               tooltip: tr('more'),
@@ -1274,25 +1295,36 @@ class _AppPageState extends State<AppPage> {
                   child: RefreshIndicator(
                     onRefresh: () async {
                       if (app != null) {
+                        if (app.app.disabled) {
+                          showMessage(tr('appDisabledNoUpdateCheck'), context);
+                          return;
+                        }
                         await getUpdate(context);
                       }
                     },
                     child: CustomScrollView(
                       slivers: [
-                        _buildBackButton(),
+                        const SliverToBoxAdapter(
+                          child: SizedBox(height: AppSpacings.sm),
+                        ),
                         _buildHeaderSection(app),
                         ..._buildRepoRenameSection(app, appsProvider),
-                        const SliverToBoxAdapter(child: SizedBox(height: 20)),
+                        const SliverToBoxAdapter(
+                          child: SizedBox(height: AppSpacings.sectionGap),
+                        ),
                         ..._buildVersionInfoSections(app),
-                        const SliverToBoxAdapter(child: SizedBox(height: 20)),
+                        const SliverToBoxAdapter(
+                          child: SizedBox(height: AppSpacings.sectionGap),
+                        ),
                         ..._buildSourceInfoSections(
                           app,
                           appsProvider,
-                          settingsProvider,
                           certs,
                           hasAssets,
                         ),
-                        const SliverToBoxAdapter(child: SizedBox(height: 20)),
+                        const SliverToBoxAdapter(
+                          child: SizedBox(height: AppSpacings.sectionGap),
+                        ),
                         _buildCategorySection(app, appsProvider),
                         ..._buildAboutSection(app),
                         const SliverToBoxAdapter(child: SizedBox(height: 32)),

@@ -8,17 +8,14 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:android_system_font/android_system_font.dart';
 import 'package:android_package_manager/android_package_manager.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:http/io_client.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:obtainium/custom_errors.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:path_provider/path_provider.dart';
@@ -26,16 +23,16 @@ import 'package:flutter_fgbg/flutter_fgbg.dart';
 import 'package:obtainium/providers/source_provider.dart';
 import 'package:http/http.dart';
 import 'package:workmanager/workmanager.dart';
-import 'package:obtainium/main.dart';
-// ignore: implementation_imports
-import 'package:easy_localization/src/easy_localization_controller.dart';
-// ignore: implementation_imports
-import 'package:easy_localization/src/localization.dart';
 
 import 'package:obtainium/providers/apps_provider_import_export.dart';
 import 'package:obtainium/providers/apps_provider_install.dart';
 import 'package:obtainium/providers/apps_provider_lifecycle.dart';
 import 'package:obtainium/providers/apps_provider_updates.dart';
+
+import 'package:obtainium/utils/bg_update_guards.dart';
+import 'package:obtainium/utils/cache_dir_utils.dart';
+import 'package:obtainium/utils/signing_cert_utils.dart';
+import 'package:obtainium/utils/translation_loader.dart';
 
 export 'apps_provider_import_export.dart';
 export 'apps_provider_install.dart';
@@ -124,7 +121,7 @@ class AppInMemory {
   );
 
   String get name => app.finalName;
-  String get author => app.overrideAuthor ?? app.finalAuthor;
+  String get author => app.finalAuthor;
 
   bool get needsRefreshBeforeDownload =>
       app.settings.getBool('refreshBeforeDownload') ||
@@ -134,20 +131,10 @@ class AppInMemory {
     return installedInfo?.signingInfo?.hasMultipleSigners ?? false;
   }
 
-  List<String> get certificateHashes {
-    // https://developer.android.com/reference/android/content/pm/SigningInfo#getApkContentsSigners()
-    final signatures = hasMultipleSigners
-        ? installedInfo?.signingInfo?.apkContentSigners
-        : installedInfo?.signingInfo?.signingCertificateHistory;
+  bool get isSystemDisabled => installedInfo?.applicationInfo?.enabled == false;
 
-    return signatures?.map((signature) {
-          final digest = sha256.convert(signature);
-          return digest.bytes
-              .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
-              .join(':');
-        }).toList() ??
-        [];
-  }
+  List<String> get certificateHashes =>
+      certHashesFromSigningInfo(installedInfo?.signingInfo).toList();
 }
 
 class DownloadedApk {
@@ -156,7 +143,7 @@ class DownloadedApk {
   DownloadedApk(this.appId, this.file);
 }
 
-enum DownloadedDirType { xapk, zip, tarball }
+enum DownloadedDirType { xapk, zip, tarball, splitApks }
 
 class DownloadedDir {
   String appId;
@@ -165,10 +152,6 @@ class DownloadedDir {
   DownloadedDirType type;
   DownloadedDir(this.appId, this.file, this.extracted, this.type);
 }
-
-/// Delegates to [VersionService.findStandardFormatsForVersion].
-Set<String> findStandardFormatsForVersion(String version, bool strict) =>
-    VersionService().findStandardFormatsForVersion(version, strict);
 
 /// Removes all matching elements and appends the last match to the end.
 /// This is intentionally deduplicating — only one instance is re-added.
@@ -190,59 +173,58 @@ List<T> _moveToEnd<T extends Object>(List<T> arr, bool Function(T) match) {
 List<String> moveStrToEnd(List<String> arr, String str, {String? strB}) =>
     _moveToEnd(arr, (e) => e == str || e == strB);
 
-/// See [_moveToEnd] for semantic details.
-List<MapEntry<String, int>> moveStrToEndMapEntryWithCount(
-  List<MapEntry<String, int>> arr,
-  MapEntry<String, int> str, {
-  MapEntry<String, int>? strB,
-}) => _moveToEnd(arr, (e) => e.key == str.key || e.key == strB?.key);
-
 Future<File> downloadFileWithRetry(
-  String url,
   String fileName,
   bool fileNameHasExt,
   Function? onProgress,
-  String destDir, {
+  String destDir,
+  Map<String, dynamic> additionalSettings, {
   bool useExisting = true,
   Map<String, String>? headers,
   int retries = _defaultRetries,
-  bool allowInsecure = false,
-  LogsProvider? logs,
   CancellationToken? cancellationToken,
+  Future<bool> Function()? holdRetry,
 }) async {
   try {
     return await downloadFile(
-      url,
       fileName,
       fileNameHasExt,
       onProgress,
       destDir,
+      additionalSettings,
       useExisting: useExisting,
       headers: headers,
-      allowInsecure: allowInsecure,
-      logs: logs,
       cancellationToken: cancellationToken,
     );
   } catch (e) {
     // A cancellation is not one of the retryable error types, so it naturally
-    // falls through to rethrow below.
+    // falls through to rethrow below. 429/5xx responses are transient and
+    // should be retried like transport failures.
+    final bool retryableHTTPError =
+        e is HTTPStatusError && (e.statusCode == 429 || e.statusCode >= 500);
     if (retries > 0 &&
         (e is ClientException ||
             e is SocketException ||
-            e is TimeoutException)) {
+            e is TimeoutException ||
+            e is HttpException ||
+            retryableHTTPError)) {
+      // The hook may hold the retry back (see AppsProviderInstall) and returns
+      // false when retrying is pointless, so the original error is reported.
+      if (holdRetry != null && !await holdRetry()) {
+        rethrow;
+      }
       await Future.delayed(const Duration(seconds: _retryDelaySeconds));
       return await downloadFileWithRetry(
-        url,
         fileName,
         fileNameHasExt,
         onProgress,
         destDir,
+        additionalSettings,
         useExisting: useExisting,
         headers: headers,
         retries: (retries - 1),
-        allowInsecure: allowInsecure,
-        logs: logs,
         cancellationToken: cancellationToken,
+        holdRetry: holdRetry,
       );
     } else {
       rethrow;
@@ -250,35 +232,24 @@ Future<File> downloadFileWithRetry(
   }
 }
 
-String hashListOfLists(List<List<int>> data) {
+String _hashListOfLists(List<List<int>> data) {
   final bytes = utf8.encode(jsonEncode(data));
   return sha256.convert(bytes).toString().substring(0, 8);
 }
 
 Future<String> checkPartialDownloadHashDynamic(
-  String url, {
+  Map<String, dynamic> additionalSettings, {
   int startingSize = _partialHashCheckStartingSize,
   int lowerLimit = _partialHashCheckLowerLimit,
   Map<String, String>? headers,
-  bool allowInsecure = false,
 }) async {
   for (int i = startingSize; i >= lowerLimit; i -= _partialHashCheckDecrement) {
     // Both requests fetch the same byte range to confirm the hash is
     // stable. The loop decrements on mismatch; when two consecutive
     // requests agree, the hash is considered valid.
     final List<String> ab = await Future.wait([
-      checkPartialDownloadHash(
-        url,
-        i,
-        headers: headers,
-        allowInsecure: allowInsecure,
-      ),
-      checkPartialDownloadHash(
-        url,
-        i,
-        headers: headers,
-        allowInsecure: allowInsecure,
-      ),
+      checkPartialDownloadHash(additionalSettings, i, headers: headers),
+      checkPartialDownloadHash(additionalSettings, i, headers: headers),
     ]);
     if (ab[0] == ab[1]) {
       return ab[0];
@@ -288,43 +259,47 @@ Future<String> checkPartialDownloadHashDynamic(
 }
 
 Future<String> checkPartialDownloadHash(
-  String url,
+  Map<String, dynamic> additionalSettings,
   int bytesToGrab, {
   Map<String, String>? headers,
-  bool allowInsecure = false,
 }) async {
-  final req = Request('GET', Uri.parse(url));
-  if (headers != null) {
-    req.headers.addAll(headers);
-  }
-  req.headers[HttpHeaders.rangeHeader] = 'bytes=0-$bytesToGrab';
-  final client = IOClient(createHttpClient(allowInsecure));
+  final url = additionalSettings['url'] as String;
+  final reqHeaders = <String, String>{...?headers};
+  reqHeaders[HttpHeaders.rangeHeader] = 'bytes=0-$bytesToGrab';
+  final responseWithClient = await sourceRequestStreamResponse(
+    'GET',
+    reqHeaders,
+    additionalSettings,
+  );
+  final response = responseWithClient.value;
   try {
-    final response = await client.send(req);
     if (response.statusCode < 200 || response.statusCode > 299) {
-      throw ObtainiumError(response.reasonPhrase ?? tr('unexpectedError'))
-        ..url = url;
+      throw ObtainiumError(
+        (response.reasonPhrase?.isNotEmpty ?? false)
+            ? response.reasonPhrase!
+            : tr('unexpectedError'),
+      )..url = url;
     }
     final List<List<int>> bytes = await response.stream
         .take(bytesToGrab)
         .toList();
-    return hashListOfLists(bytes);
+    return _hashListOfLists(bytes);
   } finally {
-    client.close();
+    await cancelStreamedResponse(response);
   }
 }
 
 Future<String?> checkETagHeader(
-  String url, {
+  Map<String, dynamic> additionalSettings, {
   Map<String, String>? headers,
-  bool allowInsecure = false,
 }) async {
-  final reqHeaders = headers ?? {};
-  final req = Request('GET', Uri.parse(url));
-  req.headers.addAll(reqHeaders);
-  final client = IOClient(createHttpClient(allowInsecure));
+  final responseWithClient = await sourceRequestStreamResponse(
+    'GET',
+    headers ?? {},
+    additionalSettings,
+  );
+  final response = responseWithClient.value;
   try {
-    final StreamedResponse response = await client.send(req);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       return null;
     }
@@ -333,7 +308,7 @@ Future<String?> checkETagHeader(
         ? sha256.convert(utf8.encode(etag)).toString().substring(0, 12)
         : null;
   } finally {
-    client.close();
+    await cancelStreamedResponse(response);
   }
 }
 
@@ -352,12 +327,9 @@ void deleteFile(File file) {
 Future<File?> _waitForConcurrentDownload(
   File tempDownloadedFile,
   File downloadedFile,
-  LogsProvider? logs,
 ) async {
-  unawaited(
-    logs?.add(
-      'Partial download exists - will wait: ${tempDownloadedFile.uri.pathSegments.last}',
-    ),
+  AppLogger.info(
+    'Partial download exists - will wait: ${tempDownloadedFile.uri.pathSegments.last}',
   );
   int currentTempFileSize = await tempDownloadedFile.length();
   int pollCount = 0;
@@ -373,16 +345,12 @@ Future<File?> _waitForConcurrentDownload(
       }
       if (newTempFileSize > currentTempFileSize) {
         currentTempFileSize = newTempFileSize;
-        unawaited(
-          logs?.add(
-            'Existing partial download still in progress: ${tempDownloadedFile.uri.pathSegments.last}',
-          ),
+        AppLogger.info(
+          'Existing partial download still in progress: ${tempDownloadedFile.uri.pathSegments.last}',
         );
       } else {
-        unawaited(
-          logs?.add(
-            'Ignoring existing partial download: ${tempDownloadedFile.uri.pathSegments.last}',
-          ),
+        AppLogger.info(
+          'Ignoring existing partial download: ${tempDownloadedFile.uri.pathSegments.last}',
         );
         break;
       }
@@ -391,42 +359,45 @@ Future<File?> _waitForConcurrentDownload(
     }
   }
   if (downloadedFile.existsSync()) {
-    unawaited(
-      logs?.add(
-        'Existing partial download completed - not repeating: ${tempDownloadedFile.uri.pathSegments.last}',
-      ),
+    AppLogger.info(
+      'Existing partial download completed - not repeating: ${tempDownloadedFile.uri.pathSegments.last}',
     );
     return downloadedFile;
   }
-  unawaited(
-    logs?.add(
-      'Existing partial download not in progress: ${tempDownloadedFile.uri.pathSegments.last}',
-    ),
+  AppLogger.info(
+    'Existing partial download not in progress: ${tempDownloadedFile.uri.pathSegments.last}',
   );
   return null;
 }
 
 /// Downloads a file to [destDir] with progress reporting, resuming partial downloads when supported.
 Future<File> downloadFile(
-  String url,
   String fileName,
   bool fileNameHasExt,
   Function? onProgress,
-  String destDir, {
+  String destDir,
+  Map<String, dynamic> additionalSettings, {
   bool useExisting = true,
   Map<String, String>? headers,
-  bool allowInsecure = false,
-  LogsProvider? logs,
   CancellationToken? cancellationToken,
 }) async {
-  final reqHeaders = headers ?? {};
-  final headersClient = IOClient(createHttpClient(allowInsecure));
-
-  final getReq = Request('GET', Uri.parse(url));
-  getReq.headers.addAll(reqHeaders);
-  final headersResponse = await headersClient.send(getReq);
-
+  // Copy the caller's map: a resume adds a Range header below, and the same
+  // map instance is reused by downloadFileWithRetry on every attempt, so
+  // mutating it would send a stale Range on later probes.
+  final reqHeaders = headers == null
+      ? <String, String>{}
+      : Map<String, String>.of(headers);
+  final url = additionalSettings['url'] as String;
+  // Probe through the shared redirect handler so caller-supplied headers are
+  // not forwarded to a different origin by the underlying HTTP client.
+  final probeResponse = await sourceRequestStreamResponse(
+    'GET',
+    reqHeaders,
+    additionalSettings,
+  );
+  final headersResponse = probeResponse.value;
   final resHeaders = headersResponse.headers;
+  await cancelStreamedResponse(headersResponse);
 
   // Use the headers to decide what the file extension is, and
   // whether it supports partial downloads (range request), and
@@ -436,7 +407,11 @@ Future<File> downloadFile(
     ext = ext.substring(0, ext.length - 1);
   }
   final urlPath = Uri.tryParse(url)?.path ?? url;
-  if (AppSource.isApkOrContainerFile(urlPath)) {
+  if (AppSource.isApkOrContainerFile(
+    urlPath,
+    includeArchives: true,
+    includeTarballs: true,
+  )) {
     // Preserve the real extension (.apk/.xapk/.apkm/.apks) so XAPK/APKS
     // bundles are still detected and extracted downstream rather than forced
     // to .apk and handed to the APK parser.
@@ -444,9 +419,12 @@ Future<File> downloadFile(
   } else if (ext == 'attachment') {
     ext = 'apk';
   }
-  fileName = fileNameHasExt
-      ? fileName
-      : fileName.split('/').last; // Ensure the fileName is a file name
+  // Never trust a source-provided fileName: always reduce it to a plain
+  // basename so it cannot escape destDir, whatever the caller passed.
+  fileName = fileName.replaceAll('\\', '/').split('/').last;
+  if (fileName.isEmpty || fileName == '.' || fileName == '..') {
+    throw ObtainiumError(tr('unexpectedError'));
+  }
   File downloadedFile = File('$destDir/$fileName.$ext');
   if (fileNameHasExt) {
     // If the user says the filename already has an ext, ignore whatever you inferred from above
@@ -454,15 +432,19 @@ Future<File> downloadFile(
   }
 
   bool rangeFeatureEnabled = false;
-  if (resHeaders['accept-ranges']?.isNotEmpty == true) {
-    rangeFeatureEnabled =
-        resHeaders['accept-ranges']?.trim().toLowerCase() == 'bytes';
+  final acceptRanges = resHeaders['accept-ranges'];
+  if (acceptRanges?.isNotEmpty == true) {
+    rangeFeatureEnabled = acceptRanges?.trim().toLowerCase() == 'bytes';
   }
-  headersClient.close();
 
   // If you have an existing file that is usable,
   // decide whether you can use it (either return full or resume partial)
-  final fullContentLength = headersResponse.contentLength;
+  // StreamedResponse reports null for an unknown length; normalize to null.
+  final int? reportedContentLength = headersResponse.contentLength;
+  final int? fullContentLength =
+      reportedContentLength != null && reportedContentLength > 0
+      ? reportedContentLength
+      : null;
   if (useExisting && downloadedFile.existsSync()) {
     final length = downloadedFile.lengthSync();
     if (fullContentLength == null || !rangeFeatureEnabled) {
@@ -485,7 +467,6 @@ Future<File> downloadFile(
     final result = await _waitForConcurrentDownload(
       tempDownloadedFile,
       downloadedFile,
-      logs,
     );
     if (result != null) return result;
   }
@@ -516,12 +497,10 @@ Future<File> downloadFile(
   }
   final responseWithClient = await sourceRequestStreamResponse(
     'GET',
-    url,
     reqHeaders,
-    {'allowInsecure': allowInsecure},
+    additionalSettings,
   );
-  final HttpClient responseClient = responseWithClient.value.key;
-  final HttpClientResponse response = responseWithClient.value.value;
+  final response = responseWithClient.value;
   try {
     // If we requested a byte range to resume a partial download but the server
     // ignored it and returned the full file (200 instead of 206 Partial
@@ -555,17 +534,16 @@ Future<File> downloadFile(
     if (response.statusCode < 200 || response.statusCode > 299) {
       await sink.close();
       sink = null;
-      await response.drain<void>().catchError((_) {
-        unawaited(
-          logs?.add('Failed to drain response body', level: LogLevel.warning),
-        );
+      await response.stream.drain<void>().catchError((_) {
+        AppLogger.warn('Failed to drain response body');
       });
       if (tempDownloadedFile.existsSync()) {
         deleteFile(tempDownloadedFile);
       }
-      throw ObtainiumError(
-        response.reasonPhrase.isNotEmpty
-            ? response.reasonPhrase
+      throw HTTPStatusError(
+        response.statusCode,
+        (response.reasonPhrase?.isNotEmpty ?? false)
+            ? response.reasonPhrase!
             : tr(
                 'errorWithHttpStatusCode',
                 args: [response.statusCode.toString()],
@@ -575,7 +553,7 @@ Future<File> downloadFile(
 
     final downloadBuffer = BytesBuilder();
     try {
-      await response
+      await response.stream
           .map((chunk) {
             cancellationToken?.throwIfCancelled();
             received += chunk.length;
@@ -632,6 +610,16 @@ Future<File> downloadFile(
     if (onProgress != null) {
       onProgress(progress, null, null);
     }
+    // A stream can end without an error yet still be short (e.g. a server that
+    // reports Content-Length but closes early). Keep the .part file so the
+    // retry can resume via Range instead of accepting a truncated download.
+    if (fullContentLength != null &&
+        received < fullContentLength &&
+        !(cancellationToken?.isCancelled ?? false)) {
+      throw ClientException(
+        'Incomplete download: received $received of $fullContentLength bytes',
+      );
+    }
     try {
       if (tempDownloadedFile.existsSync()) {
         if (downloadedFile.existsSync()) {
@@ -642,11 +630,8 @@ Future<File> downloadFile(
               downloadedFile.deleteSync();
               tempDownloadedFile.renameSync(downloadedFile.path);
             } catch (secondErr) {
-              unawaited(
-                logs?.add(
-                  'Rename of temp download failed: $firstErr / $secondErr. Temp file left at ${tempDownloadedFile.path}',
-                  level: LogLevel.warning,
-                ),
+              AppLogger.warn(
+                'Rename of temp download failed: $firstErr / $secondErr. Temp file left at ${tempDownloadedFile.path}',
               );
             }
           }
@@ -665,11 +650,11 @@ Future<File> downloadFile(
     }
     return downloadedFile;
   } finally {
-    responseClient.close();
+    await cancelStreamedResponse(response);
     unawaited(
-      sink?.close().catchError((_) {
-        logs?.add('Failed to close download sink', level: LogLevel.warning);
-      }),
+      sink?.close().catchError(
+        (_) => AppLogger.warn('Failed to close download sink'),
+      ),
     );
   }
 }
@@ -681,18 +666,26 @@ Future<int?> getDownloadSize(
   String url, {
   Map<String, String>? headers,
   bool allowInsecure = false,
+  bool enableCertificatePinning = false,
 }) async {
   final reqHeaders = headers ?? {};
-  final client = IOClient(createHttpClient(allowInsecure));
+  final Map<String, dynamic> additionalSettings = {
+    'allowInsecure': allowInsecure,
+    'url': url,
+    'enableCertificatePinning': enableCertificatePinning,
+  };
+  final responseWithClient = await sourceRequestStreamResponse(
+    'GET',
+    reqHeaders,
+    additionalSettings,
+  );
+  final response = responseWithClient.value;
   try {
-    final getReq = Request('GET', Uri.parse(url));
-    getReq.headers.addAll(reqHeaders);
-    final response = await client.send(getReq);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       return null;
     }
     final length = response.contentLength;
-    return (length != null && length > 0) ? length : null;
+    return length != null && length > 0 ? length : null;
   } on SocketException {
     return null;
   } on TimeoutException {
@@ -702,41 +695,11 @@ Future<int?> getDownloadSize(
   } on HandshakeException {
     return null;
   } catch (e) {
-    unawaited(
-      LogsProvider().add(
-        'Unexpected error in getDownloadSize: $e',
-        level: LogLevel.error,
-      ),
-    );
+    AppLogger.error(e, message: 'Unexpected error in getDownloadSize');
     return null;
   } finally {
-    client.close();
+    await cancelStreamedResponse(response);
   }
-}
-
-/// Formats a byte count as a short human-readable string (e.g. "5.0 MB").
-String formatBytes(int bytes) {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  var size = bytes.toDouble();
-  var unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit++;
-  }
-  final value = unit == 0 ? size.toStringAsFixed(0) : size.toStringAsFixed(1);
-  return '$value ${units[unit]}';
-}
-
-/// Formats download progress as "received / total" (e.g. "5.0 MB / 20.0 MB"),
-/// or just the received amount when the total is unknown. Returns null when no
-/// bytes have been received yet.
-String? formatDownloadSize(int? receivedBytes, int? totalBytes) {
-  if (receivedBytes == null) return null;
-  if (totalBytes != null && totalBytes > 0) {
-    return '${formatBytes(receivedBytes)} / ${formatBytes(totalBytes)}';
-  }
-  return formatBytes(receivedBytes);
 }
 
 Future<List<PackageInfo>> getAllInstalledInfo() async {
@@ -756,45 +719,14 @@ Future<PackageInfo?> getInstalledInfo(String? packageName) async {
   return null;
 }
 
-/// Snapshot of a package's install state, taken before an install so that
-/// [waitForPackageInstall] can later tell whether the install landed.
-class InstallBaseline {
-  final bool wasInstalled;
-  final int? updateTime;
-  const InstallBaseline(this.wasInstalled, this.updateTime);
-}
-
-/// Captures the current install state of [appId] to compare against later.
-Future<InstallBaseline> captureInstallBaseline(String appId) async {
-  final info = await getInstalledInfo(appId);
-  return InstallBaseline(info != null, info?.lastUpdateTime);
-}
-
-/// Polls for an install that can't report completion synchronously (a silent
-/// background install, or a hand-off to an external installer). Returns true as
-/// soon as the package appears (when it wasn't installed before) or its update
-/// timestamp changes relative to [baseline] — a version-agnostic signal that
-/// also works with pseudo-versions — or false if neither happens within
-/// [attempts] × [interval].
-Future<bool> waitForPackageInstall(
-  String appId,
-  InstallBaseline baseline, {
-  required int attempts,
-  Duration interval = const Duration(milliseconds: 500),
-}) async {
-  for (var attempt = 0; attempt < attempts; attempt++) {
-    final info = await getInstalledInfo(appId);
-    if (info != null) {
-      if (!baseline.wasInstalled) return true;
-      final updateTimeAfter = info.lastUpdateTime;
-      if (baseline.updateTime == null ||
-          (updateTimeAfter != null && updateTimeAfter != baseline.updateTime)) {
-        return true;
-      }
-    }
-    await Future.delayed(interval);
-  }
-  return false;
+/// The on-device version of [app], as either its version code or version name
+/// depending on the app's `useVersionCodeAsOSVersion` setting. Null when the
+/// app is not installed.
+String? realInstalledVersionOf(App app, PackageInfo? installedInfo) {
+  if (installedInfo == null) return null;
+  return app.settings.getBool('useVersionCodeAsOSVersion')
+      ? installedInfo.versionCode?.toString()
+      : installedInfo.versionName;
 }
 
 Future<Directory> getAppStorageDir() async {
@@ -808,6 +740,22 @@ Future<Directory> getAppStorageDir() async {
     }
   } catch (_) {}
   return await getApplicationDocumentsDirectory();
+}
+
+Directory? selectPrimaryExternalCache(
+  List<Directory>? cacheDirs,
+  Directory? primaryExternal,
+) {
+  if (cacheDirs == null || cacheDirs.isEmpty || primaryExternal == null) {
+    return null;
+  }
+  final primaryDataDir = primaryExternal.absolute.parent.parent.path;
+  for (final dir in cacheDirs) {
+    if (dir.absolute.parent.parent.path == primaryDataDir) {
+      return dir;
+    }
+  }
+  return null;
 }
 
 class AppsProvider with ChangeNotifier {
@@ -833,9 +781,16 @@ class AppsProvider with ChangeNotifier {
   /// atomic guard (preventing concurrent batches) and a deduplication
   /// mechanism: subsequent callers receive the existing completer's future.
   Completer<List<App>>? updateCheckCompleter;
-  double? refreshProgress;
-  LogsProvider logs = LogsProvider();
 
+  CancellationToken? updateCheckCancellation;
+
+  void cancelUpdateCheck() => updateCheckCancellation?.cancel();
+
+  /// Update-check progress (0..1), or null when no check is running. Exposed as
+  /// a [ValueNotifier] so the progress bar can rebuild on frequent ticks
+  /// WITHOUT triggering a full [notify] (which would rerun the expensive app
+  /// list pipeline on every listener each tick and stutter the UI).
+  final ValueNotifier<double?> refreshProgress = ValueNotifier<double?>(null);
   // Serializes concurrent loadApps() calls without busy-waiting.
   Completer<void>? appsLoadingCompleter;
 
@@ -844,6 +799,8 @@ class AppsProvider with ChangeNotifier {
 
   // Set in dispose() to guard against deferred callbacks running post-disposal.
   bool _disposed = false;
+
+  final Completer<void> _readyCompleter = Completer<void>();
 
   // Tracks whether a background save occurred since the last load.
   bool _needsBgReload = false;
@@ -861,6 +818,7 @@ class AppsProvider with ChangeNotifier {
   late final SettingsProvider settingsProvider;
   Directory? _apkDir;
   Directory? _iconsCacheDir;
+  Directory? cachedAppsDir;
 
   Directory get apkDir {
     if (_apkDir == null) {
@@ -880,6 +838,8 @@ class AppsProvider with ChangeNotifier {
     return _iconsCacheDir!;
   }
 
+  Future<void> get ready => _readyCompleter.future;
+
   Iterable<AppInMemory> getAppValues() {
     _reloadIfBgSaved();
     return apps.values;
@@ -889,12 +849,7 @@ class AppsProvider with ChangeNotifier {
     if (!_needsBgReload) return;
     _needsBgReload = false;
     loadApps().catchError((e) {
-      unawaited(
-        logs.add(
-          'Reload after background save failed: $e',
-          level: LogLevel.error,
-        ),
-      );
+      AppLogger.error(e, message: 'Reload after background save failed');
     });
   }
 
@@ -916,6 +871,7 @@ class AppsProvider with ChangeNotifier {
 
   /// Requests cancellation of an ongoing download for [appId], if any.
   void cancelDownload(String appId) {
+    if (_disposed) return;
     _downloadCancellations[appId]?.cancel();
     final entry = apps[appId];
     if (entry != null && entry.downloadProgress != null) {
@@ -942,23 +898,16 @@ class AppsProvider with ChangeNotifier {
     _autoExportDebounce = Timer(const Duration(seconds: 2), () {
       if (!_disposed) {
         export(isAuto: true).catchError((e) {
-          unawaited(
-            logs.add('Auto-export failed: $e', level: LogLevel.warning),
-          );
+          AppLogger.warn('Auto-export failed: $e');
           return null;
         });
       }
     });
   }
 
-  AppsProvider({
-    bool isBg = false,
-    SettingsProvider? settingsProvider,
-    LogsProvider? logsProvider,
-  }) {
+  AppsProvider({bool isBg = false, SettingsProvider? settingsProvider}) {
     _isBg = isBg;
     this.settingsProvider = settingsProvider ?? SettingsProvider();
-    logs = logsProvider ?? LogsProvider();
     // Subscribe to changes in the app foreground status
     foregroundStream = FGBGEvents.instance.stream.asBroadcastStream();
     foregroundSubscription = foregroundStream?.listen((event) async {
@@ -978,29 +927,22 @@ class AppsProvider with ChangeNotifier {
     }
     () async {
       await this.settingsProvider.initializeSettings();
-      var useExternalCache = false;
+      Directory? cacheRoot;
       try {
-        final cacheDirs = await getExternalCacheDirectories();
-        if (cacheDirs?.isNotEmpty ?? false) {
-          _apkDir = cacheDirs!.first;
-          _iconsCacheDir = Directory('${cacheDirs.first.path}/icons');
-          if (!_iconsCacheDir!.existsSync()) {
-            _iconsCacheDir!.createSync();
-          }
-          useExternalCache = true;
-        }
+        cacheRoot = selectPrimaryExternalCache(
+          await getExternalCacheDirectories(),
+          await getExternalStorageDirectory(),
+        );
       } catch (_) {}
-      if (!useExternalCache) {
-        _apkDir = Directory('${(await getAppStorageDir()).path}/apks');
-        if (!_apkDir!.existsSync()) {
-          _apkDir!.createSync();
-        }
-        _iconsCacheDir = Directory('${(await getAppStorageDir()).path}/icons');
-        if (!_iconsCacheDir!.existsSync()) {
-          _iconsCacheDir!.createSync();
-        }
-      }
+      final cacheDirs = resolveCacheDirectories(
+        externalCacheRoot: cacheRoot,
+        internalCacheRoot: await getApplicationCacheDirectory(),
+      );
+      _apkDir = cacheDirs.apkDir;
+      _iconsCacheDir = cacheDirs.iconsDir;
       if (!isBg) {
+        loadingApps = true;
+        notify();
         await loadApps();
         final cutoff = DateTime.now().subtract(const Duration(days: 7));
         await for (var entity in apkDir.list()) {
@@ -1012,21 +954,29 @@ class AppsProvider with ChangeNotifier {
             }
           }
         }
+        _readyCompleter.complete();
       }
     }().catchError((e) {
+      if (!_readyCompleter.isCompleted) _readyCompleter.completeError(e);
       initError = e.toString();
-      unawaited(
-        logs.add('AppsProvider async init error: $e', level: LogLevel.error),
-      );
+      AppLogger.error(e, message: 'AppsProvider async init error');
     });
   }
 
   @override
   void dispose() {
+    if (NotificationsProvider.onDownloadCancelRequested == cancelDownload) {
+      NotificationsProvider.onDownloadCancelRequested = null;
+    }
+    for (final token in _downloadCancellations.values) {
+      token.cancel();
+    }
+    _downloadCancellations.clear();
     _disposed = true;
     foregroundSubscription?.cancel();
     _autoExportDebounce?.cancel();
     _eventSubscription?.cancel();
+    refreshProgress.dispose();
     super.dispose();
   }
 
@@ -1043,7 +993,10 @@ class AppsProvider with ChangeNotifier {
     final Map<String, dynamic> errorsMap = results[1];
     for (var app in pps) {
       if (apps.containsKey(app.id)) {
-        errorsMap.addAll({app.id: tr('appAlreadyAdded')});
+        errorsMap.addAll({
+          app.id:
+              '${tr('appAlreadyAdded')}: ${apps[app.id]?.app.name ?? app.id}',
+        });
       } else {
         await saveApps([app], onlyIfExists: false);
       }
@@ -1059,16 +1012,13 @@ Future<void> _runBGInstallMode(
   List<String> appIds,
   AppsProvider appsProvider,
   NotificationsProvider notificationsProvider,
-  LogsProvider logs,
 ) async {
-  unawaited(logs.add('BG install task: Started.'));
+  AppLogger.info('BG install task: Started.');
   if (appIds.isEmpty) {
-    unawaited(logs.add('BG install task: No pending installs.'));
+    AppLogger.info('BG install task: No pending installs.');
     return;
   }
-  unawaited(
-    logs.add('BG install task: Installing ${appIds.length} apps silently.'),
-  );
+  AppLogger.info('BG install task: Installing ${appIds.length} apps silently.');
   try {
     await appsProvider.downloadAndInstallLatestApps(
       appIds,
@@ -1078,19 +1028,17 @@ Future<void> _runBGInstallMode(
     );
   } catch (e) {
     if (e is MultiAppMultiError) {
-      e.idsByErrorString.forEach((key, value) {
-        unawaited(
-          notificationsProvider.notify(
-            ErrorCheckingUpdatesNotification(e.errorsAppsString(key, value)),
-          ),
-        );
-      });
+      unawaited(
+        notificationsProvider.notify(
+          ErrorCheckingUpdatesNotification(e.notificationErrorString()),
+        ),
+      );
     } else {
-      unawaited(logs.add('Fatal error in BG install task: ${e.toString()}'));
+      AppLogger.error(e, message: 'Fatal error in BG install task');
       rethrow;
     }
   }
-  unawaited(logs.add('BG install task: Done installing updates.'));
+  AppLogger.info('BG install task: Done installing updates.');
 }
 
 /// Background update check and installation orchestrator.
@@ -1103,24 +1051,22 @@ Future<void> _runBGInstallMode(
 Future<void> bgUpdateCheck(
   String taskId,
   Map<String, dynamic>? params, {
-  LogsProvider? logs,
   NotificationsProvider? notifs,
   SettingsProvider? settings,
   bool forceAll = false,
 }) async {
-  final bgLogs = logs ?? LogsProvider();
   WidgetsFlutterBinding.ensureInitialized();
+  await AppLogger.init();
   await EasyLocalization.ensureInitialized();
   await TranslationLoader.load();
   params ??= {};
-  unawaited(bgLogs.add('BG task started $taskId: $params'));
+  AppLogger.info('BG task started $taskId: $params');
 
   final NotificationsProvider notificationsProvider =
       notifs ?? NotificationsProvider();
   final AppsProvider appsProvider = AppsProvider(
     isBg: true,
     settingsProvider: settings,
-    logsProvider: bgLogs,
   );
   await appsProvider.loadApps();
   await appsProvider.settingsProvider.initializeSettings();
@@ -1129,25 +1075,20 @@ Future<void> bgUpdateCheck(
   if (netResult.contains(ConnectivityResult.none) ||
       netResult.isEmpty ||
       (netResult.contains(ConnectivityResult.vpn) && netResult.length == 1)) {
-    unawaited(bgLogs.add('BG update task: No network.'));
+    AppLogger.info('BG update task: No network.');
     return;
   }
 
-  if (!appsProvider.settingsProvider.enableBackgroundUpdates ||
-      appsProvider.settingsProvider.updateInterval == 0) {
+  if (appsProvider.settingsProvider.updateInterval == 0) {
     if (!forceAll) {
-      unawaited(
-        bgLogs.add(
-          'BG update task: Skipped (enabled=${appsProvider.settingsProvider.enableBackgroundUpdates}, '
-          'interval=${appsProvider.settingsProvider.updateInterval})',
-        ),
+      AppLogger.info(
+        'BG update task: Skipped (enabled=${appsProvider.settingsProvider.enableBackgroundUpdates}, '
+        'interval=${appsProvider.settingsProvider.updateInterval})',
       );
       return;
     }
-    unawaited(
-      bgLogs.add(
-        'BG update task: Running manual check despite disabled settings',
-      ),
+    AppLogger.info(
+      'BG update task: Running manual check despite disabled settings',
     );
   }
 
@@ -1165,29 +1106,46 @@ Future<void> bgUpdateCheck(
               onlyCheckInstalledOrTrackOnlyApps: appsProvider
                   .settingsProvider
                   .onlyCheckInstalledOrTrackOnlyApps,
+              checkSystemDisabledApps:
+                  appsProvider.settingsProvider.checkSystemDisabledApps,
               forceAll: forceAll,
             )
             .map((e) => MapEntry(e, 0))),
   ];
 
-  final networkRestricted =
-      appsProvider.settingsProvider.bgUpdatesOnWiFiOnly &&
-      !netResult.contains(ConnectivityResult.wifi) &&
-      !netResult.contains(ConnectivityResult.ethernet);
+  final onUnmeteredNetwork =
+      netResult.contains(ConnectivityResult.wifi) ||
+      netResult.contains(ConnectivityResult.ethernet);
+  final onCharging = (await Battery().batteryState) == BatteryState.charging;
 
-  final chargingRestricted =
-      appsProvider.settingsProvider.bgUpdatesWhileChargingOnly &&
-      (await Battery().batteryState) != BatteryState.charging;
+  final guardDecision = evaluateBgGuards(
+    wifiMode: appsProvider.settingsProvider.bgGuardOnWiFi,
+    chargingMode: appsProvider.settingsProvider.bgGuardWhileCharging,
+    onUnmeteredNetwork: onUnmeteredNetwork,
+    charging: onCharging,
+  );
 
-  if (networkRestricted) {
-    unawaited(bgLogs.add('BG update task: Network restriction in effect.'));
+  if (guardDecision.skipChecks) {
+    if (!forceAll) {
+      AppLogger.info(
+        'BG update task: Skipped (guards set to do nothing for the current network/charging state).',
+      );
+      return;
+    }
+    AppLogger.info('BG update task: Manual run overriding "do nothing" guard.');
+  } else if (!guardDecision.allowInstalls) {
+    AppLogger.info(
+      'BG update task: Restrictions in effect (checks only, no installs).',
+    );
   }
 
-  if (chargingRestricted) {
-    unawaited(bgLogs.add('BG update task: Charging restriction in effect.'));
+  final canInstall = canInstallInBackground(
+    forceAll: forceAll,
+    decision: guardDecision,
+  );
+  if (forceAll) {
+    AppLogger.info('BG update task: Manual run: checks only, no installs.');
   }
-
-  final canInstall = !networkRestricted && !chargingRestricted;
   final silentlyInstallable = <String>[];
 
   if (toCheck.isNotEmpty) {
@@ -1196,7 +1154,6 @@ Future<void> bgUpdateCheck(
       toCheck,
       appsProvider,
       notificationsProvider,
-      bgLogs,
     );
 
     final List<App> trackOnlyToNotify = [];
@@ -1206,10 +1163,8 @@ Future<void> bgUpdateCheck(
           .canInstallSilentlyInBackground(result.updates[i]);
       if (!canInstall || !willInstallInBackground) {
         if (!result.updates[i].settings.getBool('skipUpdateNotifications')) {
-          unawaited(
-            bgLogs.add(
-              'BG update task notifying for ${result.updates[i].id} (canInstall $canInstall, canInstallSilentlyInBackground $willInstallInBackground).',
-            ),
+          AppLogger.info(
+            'BG update task notifying for ${result.updates[i].id} (canInstall $canInstall, canInstallSilentlyInBackground $willInstallInBackground).',
           );
           if (result.updates[i].settings.getBool('trackOnly')) {
             trackOnlyToNotify.add(result.updates[i]);
@@ -1233,33 +1188,27 @@ Future<void> bgUpdateCheck(
       );
     }
 
-    unawaited(
-      bgLogs.add(
-        'BG update task: Notified ${toNotify.length} updates, '
-        '${trackOnlyToNotify.length} track-only, '
-        '${result.toThrow.rawErrors.length} errors',
-      ),
+    AppLogger.info(
+      'BG update task: Notified ${toNotify.length} updates, '
+      '${trackOnlyToNotify.length} track-only, '
+      '${result.toThrow.rawErrors.length} errors',
     );
 
     if (result.toThrow.rawErrors.isNotEmpty && result.errors != null) {
-      for (var element in result.toThrow.idsByErrorString.entries) {
-        unawaited(
-          notificationsProvider.notify(
-            ErrorCheckingUpdatesNotification(
-              result.errors!.errorsAppsString(element.key, element.value),
-              id:
-                  errorCheckingUpdatesNotificationId +
-                  100 +
-                  Random().nextInt(9900),
-            ),
+      unawaited(
+        notificationsProvider.notify(
+          ErrorCheckingUpdatesNotification(
+            result.toThrow.notificationErrorString(),
           ),
-        );
-      }
+        ),
+      );
     }
   } else {
-    unawaited(bgLogs.add('BG update task: No apps due for checking.'));
+    AppLogger.info('BG update task: No apps due for checking.');
   }
-  if (canInstall) {
+  if (canInstall &&
+      appsProvider.settingsProvider.enableBackgroundUpdates &&
+      params['toCheck'] == null) {
     final discovered = appsProvider.findAppIdsWithPendingUpdates(
       installedOnly: true,
     );
@@ -1272,19 +1221,18 @@ Future<void> bgUpdateCheck(
         silentlyInstallable.add(id);
       }
     }
-    unawaited(
-      bgLogs.add(
-        'BG install task: Found ${silentlyInstallable.length} apps to install (${existing.length} from checks, ${silentlyInstallable.length - existing.length} pre-existing).',
-      ),
+    AppLogger.info(
+      'BG install task: Found ${silentlyInstallable.length} apps to install (${existing.length} from checks, ${silentlyInstallable.length - existing.length} pre-existing).',
     );
   }
-  await _runBGInstallMode(
-    silentlyInstallable,
-    appsProvider,
-    notificationsProvider,
-    bgLogs,
-  );
-  unawaited(bgLogs.add('BG task completed $taskId.'));
+  if (canInstall && params['toCheck'] == null) {
+    await _runBGInstallMode(
+      silentlyInstallable,
+      appsProvider,
+      notificationsProvider,
+    );
+  }
+  AppLogger.info('BG task completed $taskId.');
   AppsProvider._eventsController.add(null);
 }
 
@@ -1296,9 +1244,8 @@ _bgRunUpdateCheck(
   List<MapEntry<String, int>> toCheck,
   AppsProvider appsProvider,
   NotificationsProvider notificationsProvider,
-  LogsProvider logs,
 ) async {
-  unawaited(logs.add('BG update task: Started (${toCheck.length}).'));
+  AppLogger.info('BG update task: Started (${toCheck.length}).');
 
   List<App> updates = [];
   final List<MapEntry<String, int>> toRetry = [];
@@ -1320,10 +1267,8 @@ _bgRunUpdateCheck(
       updates = e.updates;
       errors = e.errors;
       errors.rawErrors.forEach((key, err) {
-        unawaited(
-          logs.add(
-            'BG update task: Got error on checking for $key \'${err.toString()}\'.',
-          ),
+        AppLogger.info(
+          'BG update task: Got error on checking for $key \'${err.toString()}\'.',
         );
 
         final toCheckApp = toCheck.firstWhere(
@@ -1337,7 +1282,8 @@ _bgRunUpdateCheck(
               : err is ClientException
               ? (_bgClientExceptionRetryWaitSeconds)
               : (toCheckApp.value + 1);
-          if (minRetryIntervalForThisApp > _bgUpdateMaxRetryWaitSeconds) {
+          if (minRetryIntervalForThisApp > _bgUpdateMaxRetryWaitSeconds &&
+              err is! RateLimitError) {
             minRetryIntervalForThisApp = _bgUpdateMaxRetryWaitSeconds;
           }
           if (minRetryIntervalForThisApp > retryAfterXSeconds) {
@@ -1350,20 +1296,18 @@ _bgRunUpdateCheck(
         }
       });
     } else {
-      unawaited(logs.add('Fatal error in BG update task: ${e.toString()}'));
+      AppLogger.error(e, message: 'Fatal error in BG update task');
       rethrow;
     }
   } finally {
     unawaited(notificationsProvider.cancel(notif.id));
   }
 
-  unawaited(logs.add('BG update task: Done checking for updates.'));
+  AppLogger.info('BG update task: Done checking for updates.');
   if (toRetry.isNotEmpty) {
-    unawaited(
-      logs.add(
-        'BG update task $taskId: Scheduling retry in ${retryAfterXSeconds}s '
-        '(${toRetry.length} to retry).',
-      ),
+    AppLogger.info(
+      'BG update task $taskId: Scheduling retry in ${retryAfterXSeconds}s '
+      '(${toRetry.length} to retry).',
     );
     final retryName = 'retry_${taskId}_${Random().nextInt(10000)}';
     await Workmanager().registerOneOffTask(
@@ -1371,11 +1315,13 @@ _bgRunUpdateCheck(
       retryName,
       initialDelay: Duration(seconds: retryAfterXSeconds),
       constraints: Constraints(
-        networkType: appsProvider.settingsProvider.bgUpdatesOnWiFiOnly
+        networkType:
+            appsProvider.settingsProvider.bgGuardOnWiFi == BgGuardMode.nothing
             ? NetworkType.unmetered
             : NetworkType.connected,
         requiresCharging:
-            appsProvider.settingsProvider.bgUpdatesWhileChargingOnly,
+            appsProvider.settingsProvider.bgGuardWhileCharging ==
+            BgGuardMode.nothing,
         requiresBatteryNotLow: false,
         requiresDeviceIdle: false,
         requiresStorageNotLow: false,
@@ -1387,7 +1333,7 @@ _bgRunUpdateCheck(
       },
     );
   } else {
-    unawaited(logs.add('BG update task: No retries needed.'));
+    AppLogger.info('BG update task: No retries needed.');
   }
 
   return (updates: updates, errors: errors, toThrow: toThrow);
@@ -1403,56 +1349,5 @@ class CancellationToken {
 
   void throwIfCancelled() {
     if (_cancelled) throw CancellationException();
-  }
-}
-
-/// Isolates the implementation-level `easy_localization/src/` imports to a
-/// single file so the rest of the codebase only depends on the public API.
-class TranslationLoader {
-  static Future<void> load() async {
-    await EasyLocalizationController.initEasyLocation();
-    final s = SettingsProvider();
-    await s.initializeSettings();
-    final forceLocale = s.forcedLocale;
-    final controller = EasyLocalizationController(
-      saveLocale: true,
-      forceLocale: forceLocale,
-      fallbackLocale: fallbackLocale,
-      supportedLocales: supportedLocales.map((e) => e.key).toList(),
-      assetLoader: const RootBundleAssetLoader(),
-      useOnlyLangCode: false,
-      useFallbackTranslations: true,
-      path: localeDir,
-      onLoadError: (FlutterError e) {
-        throw e;
-      },
-    );
-    await controller.loadTranslations();
-    Localization.load(
-      controller.locale,
-      translations: controller.translations,
-      fallbackTranslations: controller.fallbackTranslations,
-    );
-  }
-}
-// Platform channel helpers for native OS features (e.g. system font loading).
-
-class NativeFeatures {
-  static bool _systemFontLoaded = false;
-
-  static Future<ByteData> _readFileBytes(String path) async {
-    final file = File(path);
-    final bytes = await file.readAsBytes();
-    return ByteData.sublistView(bytes);
-  }
-
-  static Future<void> loadSystemFont() async {
-    if (_systemFontLoaded) return;
-    final fontLoader = FontLoader('SystemFont');
-    final fontFilePath = await AndroidSystemFont().getFilePath();
-    if (fontFilePath == null) return;
-    fontLoader.addFont(_readFileBytes(fontFilePath));
-    await fontLoader.load();
-    _systemFontLoaded = true;
   }
 }

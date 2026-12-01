@@ -1,7 +1,9 @@
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:obtainium/components/ui_widgets.dart';
 import 'package:obtainium/custom_errors.dart';
+import 'package:obtainium/theme.dart';
+import 'package:obtainium/utils/locale_utils.dart';
 import 'package:obtainium/providers/apps_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
@@ -27,6 +29,7 @@ class AppInfoDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final isTV = context.read<SettingsProvider>().isTV;
     return AlertDialog(
       scrollable: true,
       title: Text(app.name),
@@ -49,14 +52,21 @@ class AppInfoDialog extends StatelessWidget {
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
           ),
-          Text(
-            app.app.url,
-            style: textTheme.labelSmall?.copyWith(
-              decoration: TextDecoration.underline,
+          Tooltip(
+            message: tr('copyToClipboard'),
+            child: GestureDetector(
+              onLongPress: () {
+                copyToClipboard(context, app.app.url);
+              },
+              child: LinkText(
+                text: app.app.url,
+                url: app.app.url,
+                style: textTheme.labelSmall,
+              ),
             ),
           ),
           Text(app.app.id, style: textTheme.labelSmall),
-          const SizedBox(height: 8),
+          const SizedBox(height: AppSpacings.elementGap),
           Text(appInstalledVersionText(app.app), style: textTheme.bodyMedium),
           Text(
             tr(
@@ -76,6 +86,7 @@ class AppInfoDialog extends StatelessWidget {
       ),
       actions: [
         FilledButton.tonal(
+          autofocus: isTV,
           onPressed: () => Navigator.of(context).pop(),
           child: Text(tr('continue')),
         ),
@@ -91,12 +102,14 @@ class AppFilePicker extends StatefulWidget {
     this.initVal,
     this.archs,
     this.pickAnyAsset = false,
+    this.apkAbis = const {},
   });
 
   final App app;
   final MapEntry<String, String>? initVal;
   final List<String>? archs;
   final bool pickAnyAsset;
+  final Map<String, List<String>> apkAbis;
 
   @override
   State<AppFilePicker> createState() => _AppFilePickerState();
@@ -105,8 +118,17 @@ class AppFilePicker extends StatefulWidget {
 class _AppFilePickerState extends State<AppFilePicker> {
   MapEntry<String, String>? fileUrl;
 
+  String? _abiLabel(String url) {
+    final abis = widget.apkAbis[url];
+    if (abis == null) return null;
+    return abis.isEmpty
+        ? tr('universalApk')
+        : tr('apkAbi', args: [list2FriendlyString(abis)]);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final isTV = context.read<SettingsProvider>().isTV;
     var urlsToSelectFrom = widget.app.apkUrls;
     if (widget.pickAnyAsset) {
       urlsToSelectFrom = [...urlsToSelectFrom, ...widget.app.otherAssetUrls];
@@ -127,10 +149,12 @@ class _AppFilePickerState extends State<AppFilePicker> {
               groupValue: fileUrl!.value,
               onChanged: (String? val) {
                 setState(() {
-                  fileUrl = urlsToSelectFrom.firstWhere(
-                    (e) => e.value == val,
-                    orElse: () => urlsToSelectFrom.first,
-                  );
+                  fileUrl = urlsToSelectFrom.isNotEmpty
+                      ? urlsToSelectFrom.firstWhere(
+                          (e) => e.value == val,
+                          orElse: () => urlsToSelectFrom.first,
+                        )
+                      : fileUrl;
                 });
               },
               child: Column(
@@ -144,12 +168,31 @@ class _AppFilePickerState extends State<AppFilePicker> {
                         )
                       : const SizedBox.shrink(),
                   const SizedBox(height: 16),
-                  ...urlsToSelectFrom.map(
-                    (u) => RadioListTile<String>(
-                      title: Text(u.key),
-                      value: u.value,
-                    ),
-                  ),
+                  if (isTV)
+                    ...urlsToSelectFrom.asMap().entries.map((entry) {
+                      final abiLabel = _abiLabel(entry.value.value);
+                      return ListTile(
+                        autofocus: entry.key == 0,
+                        leading: Radio<String>(value: entry.value.value),
+                        title: Text(entry.value.key),
+                        subtitle: abiLabel == null ? null : Text(abiLabel),
+                        selected: fileUrl?.value == entry.value.value,
+                        onTap: () {
+                          setState(() {
+                            fileUrl = entry.value;
+                          });
+                        },
+                      );
+                    })
+                  else
+                    ...urlsToSelectFrom.map((u) {
+                      final abiLabel = _abiLabel(u.value);
+                      return RadioListTile<String>(
+                        title: Text(u.key),
+                        subtitle: abiLabel == null ? null : Text(abiLabel),
+                        value: u.value,
+                      );
+                    }),
                   if (widget.archs != null) const SizedBox(height: 16),
                   if (widget.archs != null)
                     Text(
@@ -159,9 +202,8 @@ class _AppFilePickerState extends State<AppFilePicker> {
                                 list2FriendlyString(
                                   widget.archs!.map((e) => '\'$e\'').toList(),
                                 ),
-                      style: const TextStyle(
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         fontStyle: FontStyle.italic,
-                        fontSize: 12,
                       ),
                     ),
                 ],
@@ -175,6 +217,7 @@ class _AppFilePickerState extends State<AppFilePicker> {
           child: Text(tr('cancel')),
         ),
         FilledButton(
+          autofocus: isTV && urlsToSelectFrom.isEmpty,
           onPressed: fileUrl != null
               ? () {
                   context.read<SettingsProvider>().selectionClick();
@@ -207,6 +250,7 @@ class _APKOriginWarningDialogState extends State<APKOriginWarningDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final isTV = context.read<SettingsProvider>().isTV;
     return AlertDialog(
       scrollable: true,
       title: Text(tr('warning')),
@@ -223,8 +267,9 @@ class _APKOriginWarningDialogState extends State<APKOriginWarningDialog> {
               ],
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: AppSpacings.elementGap),
           CheckboxListTile(
+            autofocus: isTV,
             contentPadding: EdgeInsets.zero,
             controlAffinity: ListTileControlAffinity.leading,
             value: _dontShowAgain,
@@ -241,6 +286,7 @@ class _APKOriginWarningDialogState extends State<APKOriginWarningDialog> {
           child: Text(tr('cancel')),
         ),
         FilledButton(
+          autofocus: !isTV,
           onPressed: () {
             final sp = context.read<SettingsProvider>();
             sp.selectionClick();
@@ -250,6 +296,82 @@ class _APKOriginWarningDialogState extends State<APKOriginWarningDialog> {
             Navigator.of(context).pop(true);
           },
           child: Text(tr('continue')),
+        ),
+      ],
+    );
+  }
+}
+
+/// Warns that the downloaded APK's signing certificate does not match the
+/// expected hash (user-provided) or the installed app's certificate. Pops
+/// `true` to install anyway; hard blocks only allow cancelling.
+class SigningCertMismatchDialog extends StatelessWidget {
+  const SigningCertMismatchDialog({
+    super.key,
+    required this.appName,
+    required this.expectedHashes,
+    required this.actualHashes,
+    required this.hardBlock,
+  });
+
+  final String appName;
+  final List<String> expectedHashes;
+  final List<String> actualHashes;
+
+  /// A user-provided expected hash did not match, so the install is refused
+  /// without offering an "install anyway" escape hatch.
+  final bool hardBlock;
+
+  @override
+  Widget build(BuildContext context) {
+    final isTV = context.read<SettingsProvider>().isTV;
+    final textTheme = Theme.of(context).textTheme;
+
+    Widget hashBlock(String label, List<String> hashes) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: textTheme.labelMedium),
+        if (hashes.isEmpty)
+          Text(tr('none'), style: textTheme.bodySmall)
+        else
+          for (final hash in hashes) Text(hash, style: textTheme.bodySmall),
+      ],
+    );
+
+    return AlertDialog(
+      scrollable: true,
+      title: Text(tr('signingCertMismatchTitle')),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            hardBlock
+                ? tr('signingCertMismatchHardBlockBody', args: [appName])
+                : tr('signingCertMismatchWarningBody', args: [appName]),
+          ),
+          const SizedBox(height: 12),
+          hashBlock(tr('expectedSigningCertHash'), expectedHashes),
+          const SizedBox(height: AppSpacings.elementGap),
+          hashBlock(tr('actualSigningCertHash'), actualHashes),
+        ],
+      ),
+      actions: [
+        if (!hardBlock)
+          TextButton(
+            onPressed: () {
+              context.read<SettingsProvider>().selectionClick();
+              Navigator.of(context).pop(false);
+            },
+            child: Text(tr('dontInstall')),
+          ),
+        FilledButton(
+          autofocus: !isTV,
+          onPressed: () {
+            context.read<SettingsProvider>().selectionClick();
+            Navigator.of(context).pop(!hardBlock);
+          },
+          child: Text(hardBlock ? tr('ok') : tr('installAnyway')),
         ),
       ],
     );

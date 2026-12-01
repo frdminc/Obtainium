@@ -1,10 +1,9 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/apps_provider.dart';
-import 'package:obtainium/providers/logs_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:shizuku_apk_installer/shizuku_apk_installer.dart';
 
@@ -71,16 +70,26 @@ class FleetProfileApplier {
       sp.removeOnExternalUninstall = v as bool;
   static void _setCheckUpdateOnDetailPage(SettingsProvider sp, dynamic v) =>
       sp.checkUpdateOnDetailPage = v as bool;
-  static void _setDisablePageTransitions(SettingsProvider sp, dynamic v) =>
-      sp.disablePageTransitions = v as bool;
-  static void _setReversePageTransitions(SettingsProvider sp, dynamic v) =>
-      sp.reversePageTransitions = v as bool;
+  static void _setDisablePageTransitions(SettingsProvider sp, dynamic v) {}
+  static void _setReversePageTransitions(SettingsProvider sp, dynamic v) {}
   static void _setEnableBackgroundUpdates(SettingsProvider sp, dynamic v) =>
       sp.enableBackgroundUpdates = v as bool;
   static void _setBgUpdatesOnWiFiOnly(SettingsProvider sp, dynamic v) =>
-      sp.bgUpdatesOnWiFiOnly = v as bool;
+      sp.bgGuardOnWiFi = (v as bool)
+      ? BgGuardMode.checksOnly
+      : BgGuardMode.checksAndUpdates;
   static void _setBgUpdatesWhileChargingOnly(SettingsProvider sp, dynamic v) =>
-      sp.bgUpdatesWhileChargingOnly = v as bool;
+      sp.bgGuardWhileCharging = (v as bool)
+      ? BgGuardMode.checksOnly
+      : BgGuardMode.checksAndUpdates;
+  static void _setBgGuardOnWiFi(SettingsProvider sp, dynamic v) =>
+      sp.bgGuardOnWiFi = v is num
+      ? BgGuardMode.values[v.toInt()]
+      : BgGuardMode.values.byName(v as String);
+  static void _setBgGuardWhileCharging(SettingsProvider sp, dynamic v) =>
+      sp.bgGuardWhileCharging = v is num
+      ? BgGuardMode.values[v.toInt()]
+      : BgGuardMode.values.byName(v as String);
   static void _setHighlightTouchTargets(SettingsProvider sp, dynamic v) =>
       sp.highlightTouchTargets = v as bool;
   static void _setDisableSwipeActions(SettingsProvider sp, dynamic v) =>
@@ -92,46 +101,42 @@ class FleetProfileApplier {
   static void _setExportSettings(SettingsProvider sp, dynamic v) =>
       sp.exportSettings = (v as num).toInt();
   static void _setOnlyCheckInstalledOrTrackOnlyApps(
-          SettingsProvider sp, dynamic v) =>
-      sp.onlyCheckInstalledOrTrackOnlyApps = v as bool;
+    SettingsProvider sp,
+    dynamic v,
+  ) => sp.onlyCheckInstalledOrTrackOnlyApps = v as bool;
   static void _setParallelDownloads(SettingsProvider sp, dynamic v) =>
       sp.parallelDownloads = v as bool;
   static void _setSearchDeselected(SettingsProvider sp, dynamic v) =>
       sp.searchDeselected = (v as List).cast<String>();
-  static void _setShowActionBannerForUpdateOnly(SettingsProvider sp, dynamic v) =>
-      sp.showActionBannerForUpdateOnly = v as bool;
+  static void _setShowActionBannerForUpdateOnly(
+    SettingsProvider sp,
+    dynamic v,
+  ) => sp.actionBannerMode = (v as bool)
+      ? ActionBannerMode.updatesOnly
+      : ActionBannerMode.all;
+  static void _setActionBannerMode(SettingsProvider sp, dynamic v) =>
+      sp.actionBannerMode = v is num
+      ? ActionBannerMode.values[v.toInt()]
+      : ActionBannerMode.values.byName(v as String);
   static void _setBeforeNewInstallsShareToAppVerifier(
-          SettingsProvider sp, dynamic v) =>
-      sp.beforeNewInstallsShareToAppVerifier = v as bool;
-  static void _setShizukuPretendToBeGooglePlay(SettingsProvider sp, dynamic v) =>
-      sp.shizukuPretendToBeGooglePlay = v as bool;
-  static void _setCategories(SettingsProvider sp, dynamic v,
-          {AppsProvider? appsProvider}) =>
-      sp.setCategories(
-          (v as Map).map((k, v) => MapEntry(k.toString(), (v as num).toInt())),
-          appsProvider: appsProvider);
-  static void _setForcedLocale(SettingsProvider sp, dynamic v) =>
-      sp.forcedLocale = (v as String?) != null && (v as String).isNotEmpty
-          ? _tryParseLocale(v)
-          : null;
-
-  static Locale? _tryParseLocale(String? localeString) {
-    if (localeString == null) return null;
-    final split = localeString.split('-');
-    if (split.length == 3) {
-      return Locale.fromSubtags(
-        languageCode: split[0],
-        scriptCode: split[1],
-        countryCode: split[2],
-      );
-    }
-    if (split.length == 2) {
-      return Locale(split[0], split[1]);
-    }
-    if (split.isNotEmpty) {
-      return Locale(split[0]);
-    }
-    return null;
+    SettingsProvider sp,
+    dynamic v,
+  ) => sp.beforeNewInstallsShareToAppVerifier = v as bool;
+  static void _setShizukuPretendToBeGooglePlay(
+    SettingsProvider sp,
+    dynamic v,
+  ) => sp.shizukuPretendToBeGooglePlay = v as bool;
+  static void _setCategories(
+    SettingsProvider sp,
+    dynamic v, {
+    AppsProvider? appsProvider,
+  }) => sp.setCategories(
+    (v as Map).map((k, val) => MapEntry(k.toString(), (val as num).toInt())),
+    appsProvider: appsProvider,
+  );
+  static void _setForcedLocale(SettingsProvider sp, dynamic v) {
+    final s = v as String?;
+    sp.forcedLocale = (s != null && s.isNotEmpty) ? tryParseLocale(s) : null;
   }
 
   static final Map<String, Map<String, dynamic>> _valueAliases = {
@@ -160,7 +165,7 @@ class FleetProfileApplier {
   }
 
   static final Map<String, void Function(SettingsProvider, dynamic)>
-      _setterMap = {
+  _setterMap = {
     'installMethod': _setInstallMethod,
     'installerMode': _setInstallMethod,
     'externalInstallerPackage': _setExternalInstallerPackage,
@@ -190,6 +195,8 @@ class FleetProfileApplier {
     'enableBackgroundUpdates': _setEnableBackgroundUpdates,
     'bgUpdatesOnWiFiOnly': _setBgUpdatesOnWiFiOnly,
     'bgUpdatesWhileChargingOnly': _setBgUpdatesWhileChargingOnly,
+    'bgGuardOnWiFi': _setBgGuardOnWiFi,
+    'bgGuardWhileCharging': _setBgGuardWhileCharging,
     'highlightTouchTargets': _setHighlightTouchTargets,
     'disableSwipeActions': _setDisableSwipeActions,
     'alwaysUsePhoneLayout': _setAlwaysUsePhoneLayout,
@@ -200,6 +207,7 @@ class FleetProfileApplier {
     'searchDeselected': _setSearchDeselected,
     'forcedLocale': _setForcedLocale,
     'showActionBannerForUpdateOnly': _setShowActionBannerForUpdateOnly,
+    'actionBannerMode': _setActionBannerMode,
     'beforeNewInstallsShareToAppVerifier':
         _setBeforeNewInstallsShareToAppVerifier,
     'shizukuPretendToBeGooglePlay': _setShizukuPretendToBeGooglePlay,
@@ -228,8 +236,11 @@ class FleetProfileApplier {
           message: 'Invalid profile format',
         );
       }
-      return await applyMap(sp, parsed.cast<String, dynamic>(),
-          appsProvider: appsProvider);
+      return await applyMap(
+        sp,
+        parsed.cast<String, dynamic>(),
+        appsProvider: appsProvider,
+      );
     } catch (e) {
       return FleetProfileResult(
         success: false,
@@ -259,21 +270,13 @@ class FleetProfileApplier {
         final res = await ShizukuApkInstaller().checkPermission();
         shizukuGranted = res?.startsWith('granted') ?? false;
         if (!shizukuGranted) {
-          unawaited(
-            LogsProvider().add(
-              'Fleet profile: grantFirst enabled but Shizuku permission '
-                  'not granted ($res); skipping installMethod',
-              level: LogLevel.warning,
-            ),
+          AppLogger.warn(
+            'Fleet profile: grantFirst enabled but Shizuku permission '
+            'not granted ($res); skipping installMethod',
           );
         }
       } catch (e) {
-        unawaited(
-          LogsProvider().add(
-            'Fleet profile: grantFirst Shizuku check failed: $e',
-            level: LogLevel.warning,
-          ),
-        );
+        AppLogger.warn('Fleet profile: grantFirst Shizuku check failed: $e');
         shizukuGranted = false;
       }
     }
@@ -291,7 +294,8 @@ class FleetProfileApplier {
 
       // Skip installMethod if grantFirst was requested but failed.
       if (alias == 'installMethod' || alias == 'installerMode') {
-        if (grantFirst && shizukuGranted == false &&
+        if (grantFirst &&
+            shizukuGranted == false &&
             profile[alias] == 'shizuku') {
           skipped++;
           errors.add('installMethod: Shizuku permission not granted');
@@ -313,8 +317,8 @@ class FleetProfileApplier {
       }
     }
 
-    final message = 'Applied $applied settings, skipped $skipped' +
-        (errors.isEmpty ? '' : ' (${errors.length} errors)');
+    final message =
+        'Applied $applied settings, skipped $skipped${errors.isEmpty ? '' : ' (${errors.length} errors)'}';
 
     return FleetProfileResult(
       success: errors.isEmpty,

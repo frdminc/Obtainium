@@ -3,10 +3,9 @@ import 'dart:convert';
 
 import 'package:easy_localization/easy_localization.dart';
 import 'package:html/parser.dart';
-import 'package:obtainium/app_sources/html.dart';
 import 'package:obtainium/components/generated_form_model.dart';
 import 'package:obtainium/custom_errors.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/source_provider.dart';
 
 class Farsroid extends AppSource {
@@ -18,6 +17,7 @@ class Farsroid extends AppSource {
   @override
   List<List<GeneratedFormItem>>
   get additionalSourceAppSpecificSettingFormItems => [
+    [GeneratedFormHeader(label: tr('sectionReleaseSelection'))],
     [
       GeneratedFormSwitch(
         'useFirstApkOfVersion',
@@ -52,53 +52,40 @@ class Farsroid extends AppSource {
       final String appName = Uri.parse(standardUrl).pathSegments.last;
 
       final res = await sourceRequest(standardUrl, additionalSettings);
-      if (res.statusCode != 200) {
-        throw getObtainiumHttpError(res);
-      }
+      ensureHttpSuccess(res);
       final html = parse(res.body);
-      final dlinks = html.querySelectorAll('.download-links');
+      final dlinks = html.querySelectorAll('#secure-json [data-j]');
       if (dlinks.isEmpty) {
         throw NoReleasesError();
       }
-      final postId = dlinks.first.attributes['data-post-id'] ?? '';
-      var version = dlinks.first.attributes['data-post-version'] ?? '';
+      final base64 = dlinks.map((n) => n.attributes['data-j'] ?? '').join();
+      var version =
+          html.querySelector('h3.version-name')?.text.trim().split(' ').last ??
+          '';
 
-      if (postId.isEmpty || version.isEmpty) {
+      if (base64.isEmpty || version.isEmpty) {
         throw NoVersionError();
       }
 
-      final res2 = await sourceRequest(
-        'https://${hosts[0]}/api/download-box/?post_id=$postId&post_version=$version',
-        additionalSettings,
-      );
-      if (res2.statusCode != 200) {
-        throw getObtainiumHttpError(res2);
-      }
-      Map<String, dynamic>? farsroidJson;
+      List<dynamic>? farsroidJson;
       try {
-        farsroidJson = jsonDecode(res2.body) as Map<String, dynamic>?;
+        farsroidJson =
+            jsonDecode(utf8.decode(base64Decode(base64))) as List<dynamic>?;
       } catch (e) {
-        unawaited(
-          LogsProvider().add(
-            'Failed to decode Farsroid JSON: $e',
-            level: LogLevel.error,
-          ),
-        );
+        AppLogger.error(e, message: 'Failed to decode Farsroid JSON');
         throw NoAPKError();
       }
-      final html2 = farsroidJson?['data']?['content'] as String? ?? '';
-      if (html2.isEmpty) {
-        throw NoAPKError();
-      }
-      final requestUrl = res2.request?.url;
+      final requestUrl = res.request?.url;
       if (requestUrl == null) throw NoAPKError();
       var apkLinks =
-          (await grabLinksCommon(html2, requestUrl, {
-                ...additionalSettings,
-                'skipSort': true,
-              }))
-              .map((l) => MapEntry(Uri.parse(l.key).pathSegments.last, l.key))
-              .toList();
+          farsroidJson
+              ?.map((l) => l?['url'] as String? ?? '')
+              .where((l) => l.isNotEmpty)
+              .map((l) => ensureAbsoluteUrl(l, requestUrl))
+              .where((l) => AppSource.isApkOrContainerFile(l))
+              .map((l) => MapEntry(Uri.parse(l).pathSegments.last, l))
+              .toList() ??
+          <MapEntry<String, String>>[];
 
       apkLinks = filterApks(
         apkLinks,
@@ -112,7 +99,12 @@ class Farsroid extends AppSource {
         apkLinks = await filterApksByArch(apkLinks);
       }
       if (additionalSettings['useFirstApkOfVersion'] == true) {
-        apkLinks = [apkLinks.first];
+        apkLinks = [
+          apkLinks.firstWhere(
+            (l) => l.key.toLowerCase().contains(version.toLowerCase()),
+            orElse: () => apkLinks.first,
+          ),
+        ];
       }
 
       if (additionalSettings['releaseTitleAsVersion'] == true) {

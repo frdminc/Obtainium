@@ -1,24 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:animations/animations.dart';
 import 'package:app_links/app_links.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:obtainium/components/dcl_warning_dialog.dart';
 import 'package:obtainium/components/generated_form_renderer.dart';
 import 'package:obtainium/components/ui_widgets.dart';
 import 'package:obtainium/custom_errors.dart';
-import 'package:obtainium/pages/add_app.dart';
 import 'package:obtainium/pages/app.dart';
 import 'package:obtainium/pages/apps.dart';
-import 'package:obtainium/pages/settings.dart';
 import 'package:obtainium/providers/apps_provider.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/theme.dart';
+import 'package:obtainium/utils/nav_helper.dart';
 import 'package:obtainium/main.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 
 class HomePage extends StatefulWidget {
@@ -28,35 +29,34 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class NavigationPageItem {
-  late String title;
-  late IconData icon;
-  late IconData? selectedIcon;
-  late Widget widget;
-
-  NavigationPageItem(this.title, this.icon, this.widget, {this.selectedIcon});
-}
-
 class _HomePageState extends State<HomePage> {
   late final SourceProvider sourceProvider;
   late final SettingsProvider settingsProvider;
   late final AppsProvider appsProvider;
 
-  List<int> selectedIndexHistory = [];
-  bool isReversing = false;
   late AppLinks _appLinks;
   StreamSubscription<Uri>? _linkSubscription;
+
+  bool _providersInitialized = false;
 
   final GlobalKey<AppsPageState> appsPageKey = GlobalKey<AppsPageState>();
   String? selectedAppId;
   bool appsSelecting = false;
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_providersInitialized) {
+      sourceProvider = context.read<SourceProvider>();
+      settingsProvider = context.read<SettingsProvider>();
+      appsProvider = context.read<AppsProvider>();
+      _providersInitialized = true;
+    }
+  }
+
+  @override
   void initState() {
     super.initState();
-    sourceProvider = context.read<SourceProvider>();
-    settingsProvider = context.read<SettingsProvider>();
-    appsProvider = context.read<AppsProvider>();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       await showWelcomeDialogs();
@@ -64,9 +64,6 @@ class _HomePageState extends State<HomePage> {
       unawaited(initDeepLinks());
     });
   }
-
-  int get currentIndex =>
-      selectedIndexHistory.isEmpty ? 0 : selectedIndexHistory.last;
 
   void selectApp(String appId) {
     selectedAppId = appId;
@@ -83,14 +80,6 @@ class _HomePageState extends State<HomePage> {
     setState(() {});
   }
 
-  void setIsReversing(int targetIndex) {
-    final bool reversing =
-        selectedIndexHistory.isNotEmpty &&
-        selectedIndexHistory.last > targetIndex;
-    isReversing = reversing;
-    setState(() {});
-  }
-
   Future<bool> waitUntil(
     bool Function() condition, {
     Duration interval = const Duration(milliseconds: 50),
@@ -104,127 +93,114 @@ class _HomePageState extends State<HomePage> {
     return true;
   }
 
-  Future<void> switchToPage(int index) async {
-    setIsReversing(index);
-    if (index == 0) {
-      selectedIndexHistory.clear();
-    } else {
-      if (selectedIndexHistory.isEmpty || selectedIndexHistory.last != index) {
-        final int existingInd = selectedIndexHistory.indexOf(index);
-        if (existingInd >= 0) {
-          selectedIndexHistory.removeAt(existingInd);
-        }
-        selectedIndexHistory.add(index);
-      }
-      if (appsSelecting) {
-        appsSelecting = false;
-        appsPageKey.currentState?.clearSelected();
-      }
-    }
-    if (mounted) setState(() {});
-  }
-
-  void handlePop(bool useTwoPane) {
-    if (useTwoPane && selectedAppId != null) {
-      clearSelectedApp();
-    } else {
-      setIsReversing(0);
-      if (selectedIndexHistory.isNotEmpty) {
-        selectedIndexHistory.removeLast();
-      }
-      setState(() {});
-    }
-  }
-
   void pushAddApp({String? initialUrl}) {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => AddAppPage(initialUrl: initialUrl)),
-    );
+    NavHelper.pushAddAppPage(context, initialUrl: initialUrl);
+  }
+
+  void pushSettings() {
+    NavHelper.pushSettingsPage(context);
   }
 
   Future<void> showWelcomeDialogs() async {
     final sp = settingsProvider;
+    await sp.initializeSettings();
+    if (!mounted) return;
     if (!sp.welcomeShown) {
-      await showDialog(
-        context: context,
-        builder: (BuildContext ctx) {
-          return AlertDialog(
-            title: Text(tr('welcome')),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 20,
-              children: [
-                Text(tr('documentationLinksNote')),
-                const LinkText(
-                  text:
-                      'https://github.com/ImranR98/Obtainium/blob/main/README.md',
-                  url:
-                      'https://github.com/ImranR98/Obtainium/blob/main/README.md',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-              ],
+      await _showAcknowledgedDialog(
+        isAcknowledged: () => sp.welcomeShown,
+        markAcknowledged: () => sp.welcomeShown = true,
+        title: Text(tr('welcome')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpacings.sectionGap,
+          children: [
+            Text(tr('documentationLinksNote')),
+            const LinkText(
+              text: 'https://github.com/ImranR98/Obtainium/blob/main/README.md',
+              url: 'https://github.com/ImranR98/Obtainium/blob/main/README.md',
+              style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            actions: [
-              FilledButton.tonal(
-                autofocus: sp.isTV,
-                onPressed: () {
-                  sp.welcomeShown = true;
-                  Navigator.of(context).pop(null);
-                },
-                child: Text(tr('ok')),
-              ),
-            ],
-          );
-        },
+          ],
+        ),
       );
     }
     if (!mounted) return;
     if (!sp.googleVerificationWarningShown) {
-      await showDialog(
-        context: context,
-        builder: (BuildContext ctx) {
-          return AlertDialog(
-            title: Text(tr('note')),
-            scrollable: true,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 20,
-              children: [
-                Text(tr('googleVerificationWarningP1')),
-                LinkText(
-                  text: tr('googleVerificationWarningP2'),
-                  url: 'https://keepandroidopen.org/',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                Text(tr('googleVerificationWarningP3')),
-              ],
+      await _showAcknowledgedDialog(
+        isAcknowledged: () => sp.googleVerificationWarningShown,
+        markAcknowledged: () => sp.googleVerificationWarningShown = true,
+        title: Text(tr('note')),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpacings.sectionGap,
+          children: [
+            Text(tr('googleVerificationWarningP1')),
+            LinkText(
+              text: tr('googleVerificationWarningP2'),
+              url: 'https://keepandroidopen.org/',
+              style: const TextStyle(fontWeight: FontWeight.bold),
             ),
-            actions: [
-              FilledButton.tonal(
-                autofocus: sp.isTV,
-                onPressed: () {
-                  sp.googleVerificationWarningShown = true;
-                  Navigator.of(context).pop(null);
-                },
-                child: Text(tr('ok')),
-              ),
-            ],
-          );
-        },
+            Text(tr('googleVerificationWarningP3')),
+          ],
+        ),
       );
     }
+    if (!mounted) return;
+    if (sp.memoryDclRestricted &&
+        sp.useAndroidCertStore &&
+        !sp.dclWarningShown) {
+      await showDialog(
+        context: context,
+        builder: (_) => DclWarningDialog(
+          autofocus: sp.isTV,
+          onOpenSettings: () => unawaited(openAppSettings()),
+        ),
+      );
+      if (!sp.dclWarningShown) sp.dclWarningShown = true;
+    }
+  }
+
+  /// Shows a single-OK dialog and marks it as acknowledged even when it is
+  /// dismissed via the barrier or back button, so it doesn't reappear on every
+  /// launch.
+  Future<void> _showAcknowledgedDialog({
+    required bool Function() isAcknowledged,
+    required VoidCallback markAcknowledged,
+    required Widget title,
+    required Widget content,
+    bool scrollable = false,
+  }) async {
+    await showDialog(
+      context: context,
+      builder: (BuildContext ctx) {
+        return AlertDialog(
+          title: title,
+          scrollable: scrollable,
+          content: content,
+          actions: [
+            FilledButton.tonal(
+              autofocus: settingsProvider.isTV,
+              onPressed: () {
+                Navigator.of(context).pop(null);
+              },
+              child: Text(tr('ok')),
+            ),
+          ],
+        );
+      },
+    );
+    if (!isAcknowledged()) markAcknowledged();
   }
 
   Future<void> initDeepLinks() async {
     _appLinks = AppLinks();
 
     Future<void> goToAddApp(String data) async {
-      await switchToPage(0);
       if (context.mounted) pushAddApp(initialUrl: data);
     }
 
     Future<void> goToExistingApp(String appId) async {
-      await switchToPage(0);
       await waitUntil(
         () => appsPageKey.currentState != null,
         interval: const Duration(milliseconds: 100),
@@ -233,30 +209,36 @@ class _HomePageState extends State<HomePage> {
       appsPageKey.currentState?.openAppById(appId);
     }
 
-    Future<void> maybeExit(Uri uri) async {
-      final headless = uri.queryParameters['headless'] == 'true' ||
-          uri.queryParameters['exit'] == 'true';
+    Future<void> maybeExit(Uri uri, {bool defaultHeadless = false}) async {
+      final headlessParam = uri.queryParameters['headless'];
+      final exitParam = uri.queryParameters['exit'];
+      final headless =
+          headlessParam == 'true' ||
+          exitParam == 'true' ||
+          (defaultHeadless && headlessParam != 'false' && exitParam != 'false');
       if (headless && mounted) {
-        // Give any message a moment to render before leaving the app.
         await Future.delayed(const Duration(milliseconds: 500));
         if (mounted) {
-          SystemNavigator.pop();
+          await SystemNavigator.pop();
         }
       }
     }
 
     Future<void> handleUpdateLink(Uri uri) async {
+      final notificationsProvider = context.read<NotificationsProvider>();
       final path = uri.path.toLowerCase();
       final isAll = path == '/all' || path == '/update';
       final forceAll = uri.queryParameters['forceAll'] != 'false';
       final autoInstall =
-          uri.queryParameters['autoInstall'] == 'true' || isAll;
-      final headless = uri.queryParameters['headless'] == 'true' ||
-          (isAll && uri.queryParameters['headless'] != 'false');
-      final silentOnly = uri.queryParameters['silentOnly'] == 'true' ||
+          uri.queryParameters['autoInstall'] == 'true' ||
+          (isAll && uri.queryParameters['autoInstall'] != 'false');
+      final silentOnly =
+          uri.queryParameters['silentOnly'] == 'true' ||
           uri.queryParameters['silent'] == 'true';
-      final specificIds =
-          uri.queryParameters['appId']?.split(',').where((s) => s.isNotEmpty).toList();
+      final specificIds = uri.queryParameters['appId']
+          ?.split(',')
+          .where((s) => s.isNotEmpty)
+          .toList();
 
       await waitUntil(
         () => !appsProvider.loadingApps,
@@ -264,23 +246,23 @@ class _HomePageState extends State<HomePage> {
         maxAttempts: 500,
       );
 
-      Future<List<String>> _filterSilent(List<String> ids) async {
+      Future<List<String>> filterSilent(List<String> ids) async {
         if (!silentOnly) return ids;
-        final results = await Future.wait(ids.map((id) async {
-          final appInMem = appsProvider.apps[id];
-          if (appInMem == null) return null;
-          final silent = await appsProvider.canInstallSilentlyInBackground(
-              appInMem.app);
-          if (!silent) {
-            unawaited(
-              LogsProvider().add(
-                'Skipping ${appInMem.app.name}: cannot install silently',
-                level: LogLevel.warning,
-              ),
+        final results = await Future.wait(
+          ids.map((id) async {
+            final appInMem = appsProvider.apps[id];
+            if (appInMem == null) return null;
+            final silent = await appsProvider.canInstallSilentlyInBackground(
+              appInMem.app,
             );
-          }
-          return silent ? id : null;
-        }));
+            if (!silent) {
+              AppLogger.warn(
+                'Skipping ${appInMem.app.name}: cannot install silently',
+              );
+            }
+            return silent ? id : null;
+          }),
+        );
         return results.whereType<String>().toList();
       }
 
@@ -289,23 +271,13 @@ class _HomePageState extends State<HomePage> {
 
       final updates = hasSpecificIds
           ? await appsProvider
-              .checkUpdates(specificIds: specificIds, forceAll: forceAll)
-              .catchError((e) {
-                unawaited(
-                  LogsProvider().add(
-                    'Deep-link update check failed: $e',
-                    level: LogLevel.error,
-                  ),
-                );
-                return <App>[];
-              })
+                .checkUpdates(specificIds: specificIds, forceAll: forceAll)
+                .catchError((e) {
+                  AppLogger.error(e, message: 'Deep-link update check failed');
+                  return <App>[];
+                })
           : await appsProvider.checkUpdates(forceAll: forceAll).catchError((e) {
-              unawaited(
-                LogsProvider().add(
-                  'Deep-link update check failed: $e',
-                  level: LogLevel.error,
-                ),
-              );
+              AppLogger.error(e, message: 'Deep-link update check failed');
               return <App>[];
             });
 
@@ -313,22 +285,17 @@ class _HomePageState extends State<HomePage> {
         var ids = hasSpecificIds
             ? updates.map((a) => a.id).toList()
             : appsProvider.findAppIdsWithPendingUpdates(installedOnly: true);
-        ids = await _filterSilent(ids);
+        ids = await filterSilent(ids);
         if (ids.isNotEmpty) {
           unawaited(
             appsProvider
                 .downloadAndInstallLatestApps(
                   ids,
                   appNavigatorKey.currentContext,
-                  notificationsProvider: context.read<NotificationsProvider>(),
+                  notificationsProvider: notificationsProvider,
                 )
                 .catchError((e) {
-                  unawaited(
-                    LogsProvider().add(
-                      'Deep-link install failed: $e',
-                      level: LogLevel.error,
-                    ),
-                  );
+                  AppLogger.error(e, message: 'Deep-link install failed');
                   return <String>[];
                 }),
           );
@@ -344,9 +311,7 @@ class _HomePageState extends State<HomePage> {
         );
       }
 
-      if (headless) {
-        await maybeExit(uri);
-      }
+      await maybeExit(uri, defaultHeadless: isAll);
     }
 
     Future<void> handleSettingsLink(Uri uri) async {
@@ -359,33 +324,68 @@ class _HomePageState extends State<HomePage> {
 
       if (setting == 'installer' || setting == 'installmethod') {
         final mode = uri.queryParameters['mode'];
-        if (mode != null &&
-            InstallerMode.values.any((m) => m.name == mode)) {
+        if (mode != null && InstallerMode.values.any((m) => m.name == mode)) {
           settingsProvider.installerMode = mode;
           if (mounted) {
-            showMessage(
-              tr('installMethod') + ': ' + mode,
-              context,
-            );
+            showMessage('${tr('installMethod')}: $mode', context);
           }
         } else {
           throw ObtainiumError(tr('invalidInput'));
         }
       } else if (setting == 'background') {
         final enabled = uri.queryParameters['enabled'];
+        final bgGuardOnWiFiParam = uri.queryParameters['bgGuardOnWiFi'];
+        final bgGuardWhileChargingParam =
+            uri.queryParameters['bgGuardWhileCharging'];
         final wifiOnly = uri.queryParameters['wifiOnly'];
         final chargingOnly = uri.queryParameters['chargingOnly'];
         if (enabled != null) {
           settingsProvider.enableBackgroundUpdates = enabled == 'true';
         }
-        if (wifiOnly != null) {
-          settingsProvider.bgUpdatesOnWiFiOnly = wifiOnly == 'true';
+
+        // bgGuardOnWiFi / bgGuardWhileCharging take BgGuardMode names.
+        // Legacy wifiOnly / chargingOnly booleans are still accepted;
+        // the new params take precedence when both are given.
+        BgGuardMode? parseBgGuardMode(String? value, String paramName) {
+          if (value == null) return null;
+          if (BgGuardMode.values.any((m) => m.name == value)) {
+            return BgGuardMode.values.byName(value);
+          }
+          AppLogger.warn('Ignoring unknown $paramName value: $value');
+          return null;
         }
-        if (chargingOnly != null) {
-          settingsProvider.bgUpdatesWhileChargingOnly = chargingOnly == 'true';
+
+        BgGuardMode? parseLegacyBgGuardBool(String? value, String paramName) {
+          if (value == null) return null;
+          if (value == 'true') return BgGuardMode.checksOnly;
+          if (value == 'false') return BgGuardMode.checksAndUpdates;
+          AppLogger.warn('Ignoring unknown $paramName value: $value');
+          return null;
         }
+
+        final wifiMode =
+            parseBgGuardMode(bgGuardOnWiFiParam, 'bgGuardOnWiFi') ??
+            (bgGuardOnWiFiParam != null
+                ? null
+                : parseLegacyBgGuardBool(wifiOnly, 'wifiOnly'));
+        if (wifiMode != null) {
+          settingsProvider.bgGuardOnWiFi = wifiMode;
+        }
+
+        final chargingMode =
+            parseBgGuardMode(
+              bgGuardWhileChargingParam,
+              'bgGuardWhileCharging',
+            ) ??
+            (bgGuardWhileChargingParam != null
+                ? null
+                : parseLegacyBgGuardBool(chargingOnly, 'chargingOnly'));
+        if (chargingMode != null) {
+          settingsProvider.bgGuardWhileCharging = chargingMode;
+        }
+
         if (mounted) {
-          showMessage(tr('saved'), context);
+          showMessage('${tr('settings')}: ${tr('ok')}', context);
         }
       } else if (setting == 'updates') {
         final interval = uri.queryParameters['interval'];
@@ -401,7 +401,7 @@ class _HomePageState extends State<HomePage> {
           settingsProvider.parallelDownloads = parallel == 'true';
         }
         if (mounted) {
-          showMessage(tr('saved'), context);
+          showMessage('${tr('settings')}: ${tr('ok')}', context);
         }
       } else {
         throw ObtainiumError(tr('unknown'));
@@ -447,15 +447,38 @@ class _HomePageState extends State<HomePage> {
             await goToAddApp(data);
           }
         } else if (action == 'app' || action == 'apps') {
-          final dataStr = Uri.decodeComponent(data);
+          // confirm=true only works when the intent came from ADB shell
+          // (com.android.shell), marked with confirmedBy=system in MainActivity
           final autoConfirm =
               uri.queryParameters['confirm'] == 'true' &&
               uri.queryParameters['confirmedBy'] == 'system';
-          final importHeadless = uri.queryParameters['headless'] == 'true' ||
+          final importHeadless =
+              uri.queryParameters['headless'] == 'true' ||
               uri.queryParameters['exit'] == 'true';
 
+          if (!context.mounted) return;
+          final ap = appsProvider;
+          await waitUntil(
+            () => !ap.loadingApps,
+            interval: const Duration(milliseconds: 10),
+            maxAttempts: 500,
+          );
+          dynamic parsedData;
+          try {
+            parsedData = jsonDecode(data);
+          } catch (e) {
+            AppLogger.error(e, message: 'Failed to decode deep-link JSON');
+            throw ObtainiumError(tr('invalidInput'));
+          }
+          final importPayload = jsonEncode(<String, dynamic>{
+            'apps': action == 'app' ? <dynamic>[parsedData] : parsedData,
+          });
+          final conflictCount = ap
+              .appIdsInImportJSON(importPayload)
+              .where((id) => ap.apps.containsKey(id))
+              .length;
+          if (!mounted) return;
           if (!autoConfirm) {
-            if (!context.mounted) return;
             if (await showDialog(
                   context: context,
                   builder: (BuildContext ctx) {
@@ -469,11 +492,24 @@ class _HomePageState extends State<HomePage> {
                       ),
                       items: const [],
                       additionalWidgets: [
+                        if (conflictCount > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(
+                              tr(
+                                'importOverwriteWarning',
+                                args: [conflictCount.toString()],
+                              ),
+                              style: TextStyle(
+                                color: Theme.of(ctx).colorScheme.error,
+                              ),
+                            ),
+                          ),
                         ExpansionTile(
                           title: Text(tr('rawJson')),
                           children: [
                             Text(
-                              dataStr,
+                              data,
                               style: const TextStyle(fontFamily: 'monospace'),
                             ),
                           ],
@@ -486,37 +522,13 @@ class _HomePageState extends State<HomePage> {
               return;
             }
           }
-
           if (!context.mounted) return;
-          final ap = appsProvider;
-          dynamic parsedData;
-          try {
-            parsedData = jsonDecode(dataStr);
-          } catch (e) {
-            unawaited(
-              LogsProvider().add(
-                'Failed to decode deep-link JSON: $e',
-                level: LogLevel.error,
-              ),
-            );
-            throw ObtainiumError(tr('invalidInput'));
-          }
-          final importPayload = jsonEncode(<String, dynamic>{
-            'apps': action == 'app' ? <dynamic>[parsedData] : parsedData,
-          });
           final result = await ap.import(importPayload);
-          final count = result.key.length;
-          unawaited(
-            LogsProvider().add(
-              'Imported $count apps via deep-link (headless: $importHeadless)',
-              level: count > 0 ? LogLevel.info : LogLevel.warning,
-            ),
-          );
           if (mounted) {
             showMessage(
               tr(
                 'importedX',
-                args: [plural('apps', count).toLowerCase()],
+                args: [plural('apps', result.key.length).toLowerCase()],
               ),
               context,
             );
@@ -524,12 +536,31 @@ class _HomePageState extends State<HomePage> {
           if (importHeadless) {
             await maybeExit(uri);
           }
+        } else if (action == 'open') {
+          final targetId = uri.queryParameters['id'];
+          final AppsProvider ap = appsProvider;
+          await waitUntil(
+            () => !ap.loadingApps,
+            interval: const Duration(milliseconds: 10),
+            maxAttempts: 500,
+          );
+          if (targetId == null || !ap.apps.containsKey(targetId)) {
+            throw ObtainiumError(tr('appNotFound'));
+          }
+          await goToExistingApp(targetId);
+        } else if (action == 'refresh') {
+          final targetId = uri.queryParameters['id'];
+          await appsProvider.checkUpdates(
+            forceAll: targetId == null,
+            specificIds: targetId != null ? [targetId] : null,
+          );
         } else if (action == 'update') {
           await handleUpdateLink(uri);
         } else if (action == 'settings') {
           await handleSettingsLink(uri);
         } else if (action == 'appsettings') {
-          final headless = uri.queryParameters['headless'] == 'true' ||
+          final headless =
+              uri.queryParameters['headless'] == 'true' ||
               uri.queryParameters['exit'] == 'true';
           final path = uri.path.toLowerCase();
           final appId = path.split('/').where((s) => s.isNotEmpty).join('/');
@@ -559,18 +590,12 @@ class _HomePageState extends State<HomePage> {
           final updated = existing.copyWith(additionalSettings: merged);
           await appsProvider.saveApps([updated]);
 
-          unawaited(
-            LogsProvider().add(
-              'Updated settings for ${existing.name}: $settingsJson',
-              level: LogLevel.info,
-            ),
+          AppLogger.info(
+            'Updated settings for ${existing.name}: $settingsJson',
           );
 
           if (mounted) {
-            showMessage(
-              '${tr('saved')}: ${existing.name}',
-              context,
-            );
+            showMessage('${tr('saved')}: ${existing.name}', context);
           }
 
           if (headless) {
@@ -591,6 +616,7 @@ class _HomePageState extends State<HomePage> {
       await interpretLink(initialLink);
     }
 
+    if (!mounted) return;
     var dedupeInitial = initialLink != null;
     _linkSubscription = _appLinks.uriLinkStream.listen((uri) async {
       if (dedupeInitial) {
@@ -614,43 +640,9 @@ class _HomePageState extends State<HomePage> {
     final settingsProvider = context.watch<SettingsProvider>();
     final isTV = context.select<SettingsProvider, bool>((p) => p.isTV);
 
-    final pages = <NavigationPageItem>[
-      NavigationPageItem(
-        tr('appsString'),
-        Icons.apps_outlined,
-        const SizedBox.shrink(),
-        selectedIcon: Icons.apps,
-      ),
-      NavigationPageItem(
-        tr('settings'),
-        Icons.settings_outlined,
-        const SettingsPage(),
-        selectedIcon: Icons.settings,
-      ),
-    ];
-
     final layoutWidth = MediaQuery.sizeOf(context).width;
     final useLargeScreen = isTV || layoutWidth >= 840;
-    final useRail = useLargeScreen && !settingsProvider.alwaysUsePhoneLayout;
-    final updateCount = context.select<AppsProvider, int>(
-      (p) => p.findAppIdsWithPendingUpdates(installedOnly: true).length,
-    );
-
-    Widget destIcon(NavigationPageItem e, {bool selected = false}) {
-      final icon = Icon(selected ? (e.selectedIcon ?? e.icon) : e.icon);
-      if (e.title == tr('appsString') && updateCount > 0) {
-        return Semantics(
-          label: '$updateCount ${tr('updates')}',
-          child: Badge(label: Text('$updateCount'), child: icon),
-        );
-      }
-      return icon;
-    }
-
-    final currentIndex = this.currentIndex;
-
-    final twoPane = useLargeScreen && !settingsProvider.alwaysUsePhoneLayout;
-    final useTwoPane = twoPane && currentIndex == 0;
+    final useTwoPane = useLargeScreen && !settingsProvider.alwaysUsePhoneLayout;
 
     final detailPane =
         selectedAppId != null &&
@@ -667,163 +659,100 @@ class _HomePageState extends State<HomePage> {
             message: tr('selectAppForDetails'),
           );
 
-    final Widget content;
-    if (useTwoPane) {
-      content = Row(
-        children: [
-          Expanded(
-            flex: 2,
-            child: AppsPage(
-              key: appsPageKey,
-              onAppSelected: selectApp,
-              selectedAppId: selectedAppId,
-              onSelectionChanged: setAppsSelecting,
-            ),
-          ),
-          const VerticalDivider(width: 1),
-          Expanded(flex: 3, child: detailPane),
-        ],
-      );
-    } else {
-      content = PageTransitionSwitcher(
-        duration: Duration(
-          milliseconds: settingsProvider.disablePageTransitions ? 0 : 300,
-        ),
-        reverse: settingsProvider.reversePageTransitions
-            ? !isReversing
-            : isReversing,
-        transitionBuilder: (child, animation, secondaryAnimation) {
-          return SharedAxisTransition(
-            animation: animation,
-            secondaryAnimation: secondaryAnimation,
-            transitionType: SharedAxisTransitionType.horizontal,
-            child: child,
-          );
-        },
-        child: currentIndex == 0
-            ? AppsPage(key: appsPageKey, onSelectionChanged: setAppsSelecting)
-            : pages.elementAt(currentIndex).widget,
-      );
-    }
+    final appsPage = AppsPage(
+      key: appsPageKey,
+      onAppSelected: useTwoPane ? selectApp : null,
+      selectedAppId: selectedAppId,
+      onSelectionChanged: setAppsSelecting,
+    );
 
     void onAddPressed() {
       settingsProvider.selectionClick();
       pushAddApp();
     }
 
-    // Compact FAB for the rail trailing (an extended FAB would overflow it);
-    // an expressive extended FAB for the bottom layout's primary action.
-    final createFab = FloatingActionButton(
-      onPressed: onAddPressed,
-      tooltip: tr('addApp'),
-      child: const Icon(Icons.add),
-    );
-    final actionsFab = FloatingActionButton(
-      onPressed: () {
-        settingsProvider.selectionClick();
-        appsPageKey.currentState?.showSelectedAppActions();
-      },
-      tooltip: plural('action', 2),
-      child: const Icon(Icons.more_vert),
+    void onActionsPressed() {
+      settingsProvider.selectionClick();
+      appsPageKey.currentState?.showSelectedAppActions();
+    }
+
+    // Use the same extended (icon + label) FABs on every layout, so the
+    // tablet/two-pane UI matches mobile.
+    final actionsFab = TvFocusRing(
+      borderRadius: AppRadii.medium,
+      shape: const StadiumBorder(),
+      child: FloatingActionButton.extended(
+        heroTag: null,
+        onPressed: onActionsPressed,
+        tooltip: plural('action', 2),
+        icon: const Icon(Icons.more_vert),
+        label: Text(plural('action', 2)),
+      ),
     );
     final createFabExtended = FloatingActionButton.extended(
+      heroTag: null,
       onPressed: onAddPressed,
       tooltip: tr('addApp'),
       icon: const Icon(Icons.add),
       label: Text(tr('add')),
     );
 
+    final loadingApps = context.select<AppsProvider, bool>(
+      (p) => p.loadingApps,
+    );
+
+    // On TV the add-app and actions affordances live in the list itself (a
+    // FAB would overlap the tiles and is awkward to reach with a remote).
+    final Widget? fab = isTV
+        ? null
+        : appsSelecting
+        ? actionsFab
+        : (loadingApps ? null : createFabExtended);
+
+    final Widget content;
+    if (useTwoPane) {
+      // Host the FAB in a nested Scaffold around the first pane so it aligns
+      // with the app list instead of floating over the detail pane.
+      // TVs give the list the larger share: it is the primary navigation
+      // surface and the detail pane only ever shows one app.
+      content = Row(
+        children: [
+          Expanded(
+            flex: isTV ? 3 : 2,
+            child: Scaffold(
+              backgroundColor: Colors.transparent,
+              body: appsPage,
+              floatingActionButton: fab,
+            ),
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(flex: isTV ? 2 : 3, child: detailPane),
+        ],
+      );
+    } else {
+      content = appsPage;
+    }
+
     return PopScope(
-      canPop: currentIndex == 0,
+      canPop: selectedAppId == null,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) {
-          handlePop(useTwoPane);
-        }
+        if (didPop) return;
+        // The first BACK while editing dismisses the keyboard only.
+        if (isEditingTextField()) return;
+        clearSelectedApp();
       },
       child: Scaffold(
         backgroundColor: Theme.of(context).colorScheme.surface,
-        body: useRail
-            ? Row(
-                children: [
-                  FocusTraversalGroup(
-                    child: NavigationRail(
-                      groupAlignment: isTV ? -1.0 : 0.0,
-                      destinations: pages
-                          .map(
-                            (e) => NavigationRailDestination(
-                              icon: destIcon(e),
-                              selectedIcon: destIcon(e, selected: true),
-                              label: Text(e.title),
-                            ),
-                          )
-                          .toList(),
-                      selectedIndex: currentIndex,
-                      onDestinationSelected: switchToPage,
-                      labelType: NavigationRailLabelType.all,
-                      trailing: Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: currentIndex != 0
-                            ? const SizedBox(width: 56, height: 56)
-                            : appsSelecting
-                            ? actionsFab
-                            : createFab,
-                      ),
-                    ),
-                  ),
-                  const VerticalDivider(thickness: 1, width: 1),
-                  Expanded(
-                    child: useTwoPane
-                        ? content
-                        : Align(
-                            alignment: Alignment.topCenter,
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 720),
-                              child: content,
-                            ),
-                          ),
-                  ),
-                ],
-              )
-            : content,
-        floatingActionButton: useRail || currentIndex != 0 || appsSelecting
-            ? null
-            : createFabExtended,
-        bottomNavigationBar: useRail
-            ? null
-            : FocusTraversalGroup(
-                child: Focus(
-                  onKeyEvent: (node, event) {
-                    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-                    if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-                      switchToPage((currentIndex + 1) % pages.length);
-                      return KeyEventResult.handled;
-                    }
-                    if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-                      switchToPage(
-                        (currentIndex - 1 + pages.length) % pages.length,
-                      );
-                      return KeyEventResult.handled;
-                    }
-                    return KeyEventResult.ignored;
-                  },
-                  child: NavigationBar(
-                    destinations: pages
-                        .map(
-                          (e) => NavigationDestination(
-                            icon: destIcon(e),
-                            selectedIcon: destIcon(e, selected: true),
-                            label: e.title,
-                          ),
-                        )
-                        .toList(),
-                    onDestinationSelected: (int index) async {
-                      settingsProvider.selectionClick();
-                      unawaited(switchToPage(index));
-                    },
-                    selectedIndex: currentIndex,
-                  ),
+        body: useTwoPane
+            ? content
+            : Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 720),
+                  child: content,
                 ),
               ),
+        floatingActionButton: useTwoPane ? null : fab,
       ),
     );
   }

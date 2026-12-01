@@ -1,11 +1,11 @@
 import 'dart:async';
 
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:obtainium/components/ui_widgets.dart';
 import 'package:obtainium/components/generated_form_renderer.dart';
-import 'package:obtainium/components/settings_widgets.dart';
 import 'package:obtainium/components/category_editor.dart';
+import 'package:obtainium/app_sources/samsunggalaxystore.dart';
 import 'package:obtainium/custom_errors.dart';
 import 'package:obtainium/pages/app.dart';
 import 'package:obtainium/pages/import_export.dart';
@@ -13,6 +13,8 @@ import 'package:obtainium/providers/apps_provider.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/theme.dart';
+import 'package:obtainium/utils/nav_helper.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
@@ -100,6 +102,7 @@ class AddAppPageState extends State<AddAppPage> {
     bool isBuilding, {
     bool updateUrlInput = false,
     String? overrideSource,
+    Map<String, dynamic> appSettings = const {},
   }) {
     if (!isBuilding) {
       userInput = input;
@@ -129,23 +132,62 @@ class AddAppPageState extends State<AddAppPage> {
           overrideChanged ||
           (prevHost != null && prevHost != source?.hosts.firstOrNull)) {
         pickedSource = source;
-        pickedSource?.runOnAddAppInputChange(userInput);
         additionalSettings = source != null
             ? getDefaultValuesFromFormItems(
                 source.combinedAppSpecificSettingFormItems,
               )
             : {};
-        additionalSettingsValid = source != null
-            ? !sourceProvider.ifRequiredAppSpecificSettingsExist(source)
-            : true;
+        if (pickedSource != null) {
+          additionalSettings.addAll(
+            pickedSource!.runOnAddAppInputChange(userInput),
+          );
+        }
         inferAppIdIfOptional = true;
-      } else if (valid && !updateUrlInput && _prevValid) {
+      } else if (valid &&
+          !updateUrlInput &&
+          _prevValid &&
+          appSettings.isEmpty) {
         return;
       }
+      if (source != null) additionalSettings.addAll(appSettings);
+      additionalSettingsValid =
+          source == null ||
+          _requiredFormFieldsFilled(source, additionalSettings);
       _prevValid = valid;
       _updateSourceNote();
       if (mounted) setState(() {});
     }
+  }
+
+  /// Returns whether all required text fields in the source's app-specific
+  /// settings form have non-empty values in [additionalSettings].
+  bool _requiredFormFieldsFilled(
+    AppSource source,
+    Map<String, dynamic> additionalSettings,
+  ) {
+    for (var row in source.combinedAppSpecificSettingFormItems) {
+      for (var item in row) {
+        if (item is GeneratedFormTextField && item.required) {
+          final value = additionalSettings[item.key];
+          if (value == null || value.toString().trim().isEmpty) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /// Host portion of the search dialog's instance URL field, tolerating
+  /// scheme-less input. Returns '' when the input is not parseable.
+  static String _searchUrlHost(String url) {
+    var raw = url.trim();
+    if (raw.isEmpty) return '';
+    if (!raw.toLowerCase().startsWith('http://') &&
+        !raw.toLowerCase().startsWith('https://')) {
+      raw = 'https://$raw';
+    }
+    return Uri.tryParse(raw)?.host ?? '';
   }
 
   void setSourceOverride(String? override) {
@@ -207,17 +249,11 @@ class AddAppPageState extends State<AddAppPage> {
   ) async {
     if (additionalSettings['releaseDateAsVersion'] != true) return true;
     if (!context.mounted) return false;
-    return await showDialog(
-          context: context,
-          builder: (BuildContext ctx) {
-            return GeneratedFormModal(
-              title: tr('releaseDateAsVersion'),
-              items: const [],
-              message: tr('releaseDateAsVersionExplanation'),
-            );
-          },
-        ) !=
-        null;
+    return await showContinueCancelDialog(
+      context,
+      title: tr('releaseDateAsVersion'),
+      message: tr('releaseDateAsVersionExplanation'),
+    );
   }
 
   Future<void> addApp(BuildContext context) async {
@@ -238,15 +274,55 @@ class AddAppPageState extends State<AddAppPage> {
       if (confirmed) {
         final s = pickedSource!;
         final trackOnly = s.enforceTrackOnly || userPickedTrackOnly;
-        app = await sourceProvider.getApp(
-          s,
-          userInput.trim(),
-          additionalSettings,
-          trackOnlyOverride: trackOnly,
-          sourceIsOverriden: pickedSourceOverride != null,
-          inferAppIdIfOptional: inferAppIdIfOptional,
-        );
-        if (isTempId(app) && !app.settings.getBool('trackOnly')) {
+        var addedWithoutCheck = false;
+        try {
+          app = await sourceProvider.getApp(
+            s,
+            userInput.trim(),
+            additionalSettings,
+            trackOnlyOverride: trackOnly,
+            sourceIsOverriden: pickedSourceOverride != null,
+            inferAppIdIfOptional: inferAppIdIfOptional,
+          );
+        } catch (e) {
+          // Only offer the fallback for unexpected failures (network issues,
+          // source bugs); typed errors mean the source was reachable and the
+          // user should see the real problem.
+          final unexpected = e is! ObtainiumError || e.unexpected;
+          if (!unexpected || !settingsProvider.allowAddingAppsWithoutCheck) {
+            rethrow;
+          }
+          if (!context.mounted) return;
+          final proceed = await showConfirmDialog(
+            context,
+            title: tr('addWithoutCheckQuestion'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(tr('addWithoutCheckExplanation')),
+                  const SizedBox(height: AppSpacings.elementGap),
+                  Text('$e'),
+                ],
+              ),
+            ),
+            confirmText: tr('addAnyway'),
+            autofocusConfirm: settingsProvider.isTV,
+          );
+          if (!proceed) return;
+          if (!context.mounted) return;
+          app = sourceProvider.buildPlaceholderApp(
+            s,
+            userInput.trim(),
+            additionalSettings,
+            sourceIsOverriden: pickedSourceOverride != null,
+          );
+          addedWithoutCheck = true;
+        }
+        if (!addedWithoutCheck &&
+            isTempId(app) &&
+            !app.settings.getBool('trackOnly')) {
           if (!context.mounted) return;
           final apkUrl = await appsProvider.confirmAppFileUrl(
             app,
@@ -281,10 +357,14 @@ class AddAppPageState extends State<AddAppPage> {
           app = app.copyWith(id: downloadedFile?.appId ?? downloadedDir!.appId);
         }
         if (appsProvider.apps.containsKey(app.id)) {
-          throw ObtainiumError(tr('appAlreadyAdded'));
+          final existing = appsProvider.apps[app.id];
+          throw ObtainiumError(
+            '${tr('appAlreadyAdded')}: ${existing?.app.name ?? app.id} (${app.id})',
+          );
         }
-        if (app.settings.getBool('trackOnly') ||
-            !app.settings.getBool('versionDetection')) {
+        if (!addedWithoutCheck &&
+            (app.settings.getBool('trackOnly') ||
+                !app.settings.getBool('versionDetection'))) {
           app = app.copyWith(installedVersion: app.latestVersion);
         }
         app = app.copyWith(categories: pickedCategories);
@@ -292,6 +372,7 @@ class AddAppPageState extends State<AddAppPage> {
       }
       if (app != null && context.mounted) {
         final route = MaterialPageRoute<void>(
+          traversalEdgeBehavior: traversalEdgeBehaviorFor(context),
           builder: (context) => AppPage(appId: app!.id),
         );
         unawaited(Navigator.of(context).pushReplacement(route));
@@ -305,12 +386,20 @@ class AddAppPageState extends State<AddAppPage> {
   }
 
   Future<void> runSearch(BuildContext context) async {
+    settingsProvider.lightImpact();
     searching = true;
     setState(() {});
-    final sourceStrings = <String, List<String>>{};
-    sourceProvider.sources.where((e) => e.canSearch).forEach((s) {
-      sourceStrings[s.name] = [s.name];
-    });
+    final options = sourceProvider.sources
+        .where((source) => source.canSearch)
+        .expand(
+          (source) => source.searchProfiles.map(
+            (profile) => (source: source, profile: profile),
+          ),
+        )
+        .toList();
+    final sourceStrings = {
+      for (final option in options) option.profile.id: [option.profile.name],
+    };
     try {
       final searchSources =
           await showDialog<List<String>?>(
@@ -331,61 +420,115 @@ class AddAppPageState extends State<AddAppPage> {
         settingsProvider.searchDeselected = sourceStrings.keys
             .where((s) => !searchSources.contains(s))
             .toList();
-        final List<MapEntry<String, Map<String, List<String>>>?>
+        final List<
+          ({
+            String source,
+            SourceSearchProfile profile,
+            Map<String, List<String>> entries,
+          })?
+        >
         results = (await Future.wait(
-          sourceProvider.sources
-              .where((e) => searchSources.contains(e.name))
-              .map((e) async {
+          options
+              .where((option) => searchSources.contains(option.profile.id))
+              .map((option) async {
+                final e = option.source;
                 try {
-                  Map<String, dynamic>? querySettings = {};
+                  Map<String, dynamic>? querySettings = Map.from(
+                    option.profile.querySettings,
+                  );
                   if (e.includeAdditionalOptsInMainSearch) {
                     querySettings = await showDialog<Map<String, dynamic>?>(
                       context: context,
                       builder: (BuildContext ctx) {
-                        return GeneratedFormModal(
-                          title: tr('searchX', args: [e.name]),
-                          items: [
-                            ...e.searchQuerySettingFormItems.map((e) => [e]),
-                            [
-                              GeneratedFormTextField(
-                                'url',
-                                label: e.hosts.isNotEmpty
-                                    ? tr('overrideSource')
-                                    : plural('url', 1).substring(2),
-                                autoCompleteOptions: [
-                                  ...(e.hosts.isNotEmpty ? [e.hosts[0]] : []),
-                                  ...appsProvider.apps.values
-                                      .where(
-                                        (a) =>
-                                            sourceProvider
-                                                .getSource(
+                        String currentUrl = e.hosts.isNotEmpty
+                            ? e.hosts[0]
+                            : '';
+                        String currentHost = _searchUrlHost(currentUrl);
+                        List<GeneratedFormItem> sourceItems = e
+                            .searchQuerySettingItemsForUrl(
+                              currentUrl,
+                              settingsProvider: settingsProvider,
+                            );
+                        return StatefulBuilder(
+                          builder:
+                              (BuildContext ctx, StateSetter setDialogState) {
+                                return GeneratedFormModal(
+                                  title: tr('searchX', args: [e.name]),
+                                  items: [
+                                    ...sourceItems.map((item) => [item]),
+                                    [
+                                      GeneratedFormTextField(
+                                        'url',
+                                        label: e.hosts.isNotEmpty
+                                            ? tr('overrideSource')
+                                            : plural('url', 1).substring(2),
+                                        autoCompleteOptions: [
+                                          ...(e.hosts.isNotEmpty
+                                              ? [e.hosts[0]]
+                                              : []),
+                                          ...appsProvider.apps.values
+                                              .where(
+                                                (a) =>
+                                                    sourceProvider
+                                                        .getSource(
+                                                          a.app.url,
+                                                          overrideSource: a
+                                                              .app
+                                                              .overrideSource,
+                                                        )
+                                                        .sourceIdentifier ==
+                                                    e.sourceIdentifier,
+                                              )
+                                              .map((a) {
+                                                final uri = Uri.parse(
                                                   a.app.url,
-                                                  overrideSource:
-                                                      a.app.overrideSource,
-                                                )
-                                                .sourceIdentifier ==
-                                            e.sourceIdentifier,
-                                      )
-                                      .map((a) {
-                                        final uri = Uri.parse(a.app.url);
-                                        return '${uri.origin}${uri.path}';
-                                      }),
-                                ],
-                                value: e.hosts.isNotEmpty ? e.hosts[0] : '',
-                                required: true,
-                              ),
-                            ],
-                          ],
+                                                );
+                                                return '${uri.origin}${uri.path}';
+                                              }),
+                                        ],
+                                        value: currentUrl,
+                                        required: true,
+                                      ),
+                                    ],
+                                  ],
+                                  onValueChanges: (values, valid, isBuilding) {
+                                    if (isBuilding) return;
+                                    final newUrl =
+                                        values['url'] as String? ?? '';
+                                    currentUrl = newUrl;
+                                    final newHost = _searchUrlHost(newUrl);
+                                    if (newHost != currentHost) {
+                                      currentHost = newHost;
+                                      setDialogState(() {
+                                        sourceItems = e
+                                            .searchQuerySettingItemsForUrl(
+                                              newUrl,
+                                              settingsProvider:
+                                                  settingsProvider,
+                                            );
+                                      });
+                                    }
+                                  },
+                                );
+                              },
                         );
                       },
                     );
                     if (querySettings == null) {
                       return null;
                     }
+                    querySettings = {
+                      ...option.profile.querySettings,
+                      ...querySettings,
+                    };
                   }
-                  return MapEntry(
-                    e.name,
-                    await e.search(searchQuery, querySettings: querySettings),
+                  return (
+                    source: e.sourceIdentifier,
+                    profile: option.profile,
+                    entries: await e.search(
+                      searchQuery,
+                      querySettings: querySettings,
+                    ),
                   );
                 } catch (err) {
                   final errorToShow = err is ObtainiumError
@@ -405,17 +548,45 @@ class AddAppPageState extends State<AddAppPage> {
 
         if (!context.mounted) return;
 
-        final Map<String, MapEntry<String, List<String>>> res = {};
+        final res =
+            <
+              String,
+              ({
+                String source,
+                String url,
+                List<String> description,
+                Map<String, dynamic> appSettings,
+              })
+            >{};
         var si = 0;
         var done = false;
         while (!done) {
           done = true;
           for (var r in results) {
-            final sourceName = r!.key;
-            if (r.value.length > si) {
+            if (r!.entries.length > si) {
               done = false;
-              final singleRes = r.value.entries.elementAt(si);
-              res[singleRes.key] = MapEntry(sourceName, singleRes.value);
+              final singleRes = r.entries.entries.elementAt(si);
+              final description = List<String>.from(singleRes.value);
+              if (options
+                      .where(
+                        (option) => option.source.sourceIdentifier == r.source,
+                      )
+                      .length >
+                  1) {
+                if (description.isEmpty) description.add(singleRes.key);
+                final author = description.length > 1 ? description[1] : '';
+                if (description.length < 2) description.add('');
+                description[1] = [
+                  r.profile.name,
+                  author,
+                ].where((part) => part.isNotEmpty).join(' · ');
+              }
+              res[res.length.toString()] = (
+                source: r.source,
+                url: singleRes.key,
+                description: description,
+                appSettings: r.profile.appSettings,
+              );
             }
           }
           si++;
@@ -424,24 +595,26 @@ class AddAppPageState extends State<AddAppPage> {
           throw ObtainiumError(tr('noResults'));
         }
         if (!context.mounted) return;
-        final List<String>? selectedUrls = await showDialog<List<String>?>(
+        final List<String>? selectedIds = await showDialog<List<String>?>(
           context: context,
           builder: (BuildContext ctx) {
             return SelectionModal(
-              entries: res.map((k, v) => MapEntry(k, v.value)),
+              entries: res.map((k, v) => MapEntry(k, v.description)),
+              entryUrls: res.map((k, v) => MapEntry(k, v.url)),
               selectedByDefault: false,
               onlyOneSelectionAllowed: true,
             );
           },
         );
-        if (selectedUrls != null && selectedUrls.isNotEmpty) {
-          final sourceName = res[selectedUrls[0]]?.key;
+        if (selectedIds != null && selectedIds.isNotEmpty) {
+          final selected = res[selectedIds[0]]!;
           changeUserInput(
-            selectedUrls[0],
+            selected.url,
             true,
             false,
             updateUrlInput: true,
-            overrideSource: sourceName,
+            overrideSource: selected.source,
+            appSettings: selected.appSettings,
           );
         }
       }
@@ -468,8 +641,8 @@ class AddAppPageState extends State<AddAppPage> {
           items: const [],
           additionalWidgets: [
             Wrap(
-              spacing: 8,
-              runSpacing: 8,
+              spacing: AppSpacings.elementGap,
+              runSpacing: AppSpacings.elementGap,
               children: sourceProvider.sources.map((e) {
                 return ActionChip(
                   label: Text(
@@ -510,165 +683,9 @@ class AddAppPageState extends State<AddAppPage> {
     );
   }
 
-  Widget _getUrlInputRow(
-    BuildContext context,
-    SettingsProvider settingsProvider,
-    bool doingSomething,
-  ) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Expanded(
-        child: GeneratedForm(
-          key: Key(urlInputKey.toString()),
-          items: [
-            [
-              GeneratedFormTextField(
-                'appSourceURL',
-                label: tr('appSourceURL'),
-                value: userInput,
-                additionalValidators: [
-                  (value) {
-                    try {
-                      sourceProvider
-                          .getSource(
-                            value ?? '',
-                            overrideSource: pickedSourceOverride,
-                          )
-                          .standardizeUrl(value ?? '');
-                    } catch (e) {
-                      return e is String
-                          ? e
-                          : e is ObtainiumError
-                          ? e.toString()
-                          : tr('error');
-                    }
-                    return null;
-                  },
-                ],
-              ),
-            ],
-          ],
-          onValueChanges: (values, valid, isBuilding) {
-            changeUserInput(values['appSourceURL']!, valid, isBuilding);
-          },
-        ),
-      ),
-      const SizedBox(width: 16),
-      SizedBox(
-        height: 56,
-        child: gettingAppInfo
-            ? const Center(child: CircularProgressIndicator())
-            : FilledButton(
-                onPressed:
-                    doingSomething ||
-                        pickedSource == null ||
-                        !_urlValid ||
-                        (pickedSource
-                                    ?.combinedAppSpecificSettingFormItems
-                                    .isNotEmpty ==
-                                true &&
-                            !additionalSettingsValid)
-                    ? null
-                    : () {
-                        settingsProvider.selectionClick();
-                        addApp(context);
-                      },
-                child: Text(tr('add')),
-              ),
-      ),
-    ],
-  );
-
-  Widget _getHTMLSourceOverrideDropdown() => Column(
-    children: [
-      Row(
-        children: [
-          Expanded(
-            child: GeneratedForm(
-              items: [
-                [
-                  GeneratedFormDropdown(
-                    'overrideSource',
-                    value: pickedSourceOverride ?? '',
-                    [
-                      MapEntry('', tr('none')),
-                      ...sourceProvider.sources
-                          .where(
-                            (s) =>
-                                s.allowOverride ||
-                                (pickedSource != null &&
-                                    pickedSource!.sourceIdentifier ==
-                                        s.sourceIdentifier),
-                          )
-                          .map((s) => MapEntry(s.sourceIdentifier, s.name)),
-                    ],
-                    label: tr('overrideSource'),
-                  ),
-                ],
-              ],
-              onValueChanges: (values, valid, isBuilding) {
-                final newOverride =
-                    (values['overrideSource'] == null ||
-                        values['overrideSource'] == '')
-                    ? null
-                    : values['overrideSource'] as String?;
-                setSourceOverride(newOverride);
-              },
-            ),
-          ),
-        ],
-      ),
-      const SizedBox(height: 16),
-    ],
-  );
-
-  Widget _getSearchBarRow(
-    BuildContext context,
-    SettingsProvider settingsProvider,
-    bool doingSomething,
-  ) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Expanded(
-        child: GeneratedForm(
-          items: [
-            [
-              GeneratedFormTextField(
-                'searchSomeSources',
-                label: tr('searchSomeSourcesLabel'),
-                required: false,
-              ),
-            ],
-          ],
-          onValueChanges: (values, valid, isBuilding) {
-            if (values.isNotEmpty && valid && !isBuilding) {
-              setState(() {
-                searchQuery = values['searchSomeSources']!.trim();
-              });
-            }
-          },
-        ),
-      ),
-      const SizedBox(width: 16),
-      SizedBox(
-        height: 56,
-        child: searching
-            ? const Center(child: CircularProgressIndicator())
-            : FilledButton(
-                onPressed: searchQuery.isEmpty || doingSomething
-                    ? null
-                    : () {
-                        runSearch(context);
-                      },
-                child: Text(tr('search')),
-              ),
-      ),
-    ],
-  );
-
   Widget _buildSourceSpecificForm(SettingsProvider settingsProvider) {
     final s = pickedSource!;
-    final formItems = s.combinedAppSpecificSettingFormItems;
+    final formItems = cloneFormItems(s.combinedAppSpecificSettingFormItems);
     for (var row in formItems) {
       for (var item in row) {
         if (additionalSettings[item.key] != null) {
@@ -685,7 +702,10 @@ class AddAppPageState extends State<AddAppPage> {
             item.value = true;
           }
           if (item.key == 'shizukuPretendToBeGooglePlay' &&
-              settingsProvider.shizukuPretendToBeGooglePlay) {
+              settingsProvider.shizukuPretendToBeGooglePlay &&
+              !(s is SamsungGalaxyStore &&
+                  additionalSettings['shizukuPretendToBeGalaxyStore'] ==
+                      true)) {
             item.value = true;
           }
         }
@@ -708,6 +728,9 @@ class AddAppPageState extends State<AddAppPage> {
             additionalSettings = values;
             additionalSettingsValid = valid;
           });
+        } else {
+          additionalSettings = values;
+          additionalSettingsValid = valid;
         }
       },
     );
@@ -719,19 +742,18 @@ class AddAppPageState extends State<AddAppPage> {
   ) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const SizedBox(height: 16),
+      const SizedBox(height: AppSpacings.xl),
       Text(
         tr('additionalOptsFor', args: [pickedSource?.name ?? tr('source')]),
-        style: TextStyle(
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(
           color: Theme.of(context).colorScheme.primary,
-          fontWeight: FontWeight.bold,
+          fontWeight: FontWeight.w600,
         ),
       ),
-      const SizedBox(height: 16),
       _buildSourceSpecificForm(settingsProvider),
-      const SizedBox(height: 12),
-      SettingsTile(
-        padding: const EdgeInsets.all(12),
+      const SizedBox(height: AppSpacings.md),
+      CardTile(
+        padding: const EdgeInsets.all(AppSpacings.md),
         child: CategorySelector(
           selected: pickedCategories.toSet(),
           alignment: WrapAlignment.start,
@@ -809,13 +831,13 @@ class AddAppPageState extends State<AddAppPage> {
     padding: EdgeInsets.only(
       left: 16,
       right: 16,
-      top: 16,
-      bottom: 16 + MediaQuery.of(context).padding.bottom,
+      top: MediaQuery.of(context).padding.top,
+      bottom: MediaQuery.of(context).padding.bottom,
     ),
     child: Wrap(
       direction: Axis.horizontal,
       alignment: WrapAlignment.spaceBetween,
-      spacing: 12,
+      spacing: AppSpacings.md,
       children: [
         ActionChip(
           onPressed: () {
@@ -850,62 +872,26 @@ class AddAppPageState extends State<AddAppPage> {
           CustomAppBar(title: tr('addApp')),
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.all(16),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                0,
+                16,
+                MediaQuery.of(context).padding.bottom,
+              ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _getUrlInputRow(context, settingsProvider, doingSomething),
-                  const SizedBox(height: 16),
-                  if (pickedSource != null) _getHTMLSourceOverrideDropdown(),
-                  if (shouldShowSearchBar)
-                    _getSearchBarRow(context, settingsProvider, doingSomething),
-                  if (pickedSource == null && userInput.isEmpty) ...[
-                    if (shouldShowSearchBar) const SizedBox(height: 16),
-                    const ImportSection(),
+                  _buildUrlRow(context, settingsProvider, doingSomething),
+                  if (pickedSource != null) ...[
+                    const SizedBox(height: 13),
+                    _buildSourceOverrideField(context),
                   ],
-                  if (pickedSource != null)
-                    FutureBuilder(
-                      future: _sourceNoteFuture,
-                      builder: (ctx, val) {
-                        if (val.data != null && val.data!.isNotEmpty) {
-                          return Padding(
-                            padding: const EdgeInsets.fromLTRB(0, 16, 0, 0),
-                            child: ConnectedCard(
-                              isFirst: true,
-                              isLast: true,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    pickedSource!.name,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .titleMedium
-                                        ?.copyWith(
-                                          color: Theme.of(
-                                            context,
-                                          ).colorScheme.primary,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                  ),
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    child: Text(
-                                      val.data!,
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.bodySmall,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        }
-                        return const SizedBox.shrink();
-                      },
-                    ),
+                  if (shouldShowSearchBar) ...[
+                    const SizedBox(height: 13),
+                    _buildSearchRow(doingSomething),
+                  ],
+                  if (pickedSource != null) _buildSourceNoteCard(context),
                   if (pickedSource != null)
                     _getAdditionalOptsCol(context, settingsProvider),
                 ],
@@ -914,6 +900,213 @@ class AddAppPageState extends State<AddAppPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildUrlRow(
+    BuildContext context,
+    SettingsProvider settingsProvider,
+    bool doingSomething,
+  ) {
+    final source = pickedSource;
+    final canAdd =
+        !doingSomething &&
+        source != null &&
+        _urlValid &&
+        userInput.trim().isNotEmpty &&
+        (source.combinedAppSpecificSettingFormItems.isEmpty ||
+            additionalSettingsValid);
+    final addAction = _fieldAction(
+      loading: gettingAppInfo,
+      icon: Icons.add_rounded,
+      tooltip: tr('add'),
+      onPressed: canAdd
+          ? () {
+              settingsProvider.selectionClick();
+              addApp(context);
+            }
+          : null,
+    );
+    final form = GeneratedForm(
+      key: Key('url-$urlInputKey'),
+      tileMode: true,
+      autofocusFirstTextField: settingsProvider.isTV,
+      items: [
+        [
+          GeneratedFormTextField(
+            'appSourceURL',
+            label: tr('appSourceURL'),
+            value: userInput,
+            required: false,
+            suffixIcon: settingsProvider.isTV
+                ? null
+                : Padding(
+                    padding: const EdgeInsets.only(right: AppSpacings.sm),
+                    child: addAction,
+                  ),
+            additionalValidators: [
+              (value) {
+                if (value == null || value.trim().isEmpty) {
+                  return null;
+                }
+                try {
+                  sourceProvider
+                      .getSource(value, overrideSource: pickedSourceOverride)
+                      .standardizeUrl(value);
+                } catch (e) {
+                  return e is String
+                      ? e
+                      : e is ObtainiumError
+                      ? e.toString()
+                      : tr('error');
+                }
+                return null;
+              },
+            ],
+          ),
+        ],
+      ],
+      onValueChanges: (values, valid, isBuilding) {
+        changeUserInput(values['appSourceURL']!, valid, isBuilding);
+      },
+    );
+    if (!settingsProvider.isTV) return form;
+    return Row(
+      children: [
+        Expanded(child: form),
+        const SizedBox(width: AppSpacings.sm),
+        Padding(
+          padding: const EdgeInsets.only(right: AppSpacings.sm),
+          child: addAction,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSourceOverrideField(BuildContext context) {
+    return GeneratedForm(
+      tileMode: true,
+      items: [
+        [
+          GeneratedFormDropdown(
+            'overrideSource',
+            value: pickedSourceOverride ?? '',
+            [
+              MapEntry('', tr('none')),
+              ...sourceProvider.sources
+                  .where(
+                    (s) =>
+                        s.allowOverride ||
+                        (pickedSource!.sourceIdentifier == s.sourceIdentifier),
+                  )
+                  .map((s) => MapEntry(s.sourceIdentifier, s.name)),
+            ],
+            label: tr('overrideSource'),
+          ),
+        ],
+      ],
+      onValueChanges: (values, valid, isBuilding) {
+        final newOverride =
+            (values['overrideSource'] == null || values['overrideSource'] == '')
+            ? null
+            : values['overrideSource'] as String?;
+        setSourceOverride(newOverride);
+      },
+    );
+  }
+
+  Widget _buildSearchRow(bool doingSomething) {
+    final isTV = context.read<SettingsProvider>().isTV;
+    final searchAction = _fieldAction(
+      loading: searching,
+      icon: Icons.search_rounded,
+      tooltip: tr('search'),
+      onPressed: doingSomething ? null : () => runSearch(context),
+    );
+    final form = GeneratedForm(
+      tileMode: true,
+      items: [
+        [
+          GeneratedFormTextField(
+            'searchSomeSources',
+            label: tr('searchSomeSourcesLabel'),
+            required: false,
+            suffixIcon: isTV
+                ? null
+                : Padding(
+                    padding: const EdgeInsets.only(right: AppSpacings.sm),
+                    child: searchAction,
+                  ),
+          ),
+        ],
+      ],
+      onValueChanges: (values, valid, isBuilding) {
+        if (values.isNotEmpty && valid && !isBuilding) {
+          setState(() {
+            searchQuery = values['searchSomeSources']!.trim();
+          });
+        }
+      },
+    );
+    if (!isTV) return form;
+    return Row(
+      children: [
+        Expanded(child: form),
+        const SizedBox(width: AppSpacings.sm),
+        Padding(
+          padding: const EdgeInsets.only(right: AppSpacings.sm),
+          child: searchAction,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSourceNoteCard(BuildContext context) {
+    return FutureBuilder(
+      future: _sourceNoteFuture,
+      builder: (ctx, val) {
+        if (val.data != null && val.data!.isNotEmpty) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(0, 16, 0, 0),
+            child: ConnectedCard(
+              isFirst: true,
+              isLast: true,
+              padding: AppPaddings.cardInner,
+              child: Text(
+                val.data!,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          );
+        }
+        return const SizedBox.shrink();
+      },
+    );
+  }
+
+  Widget _fieldAction({
+    required bool loading,
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+  }) {
+    return SizedBox.square(
+      dimension: 48,
+      child: loading
+          ? Center(child: _smallSpinner())
+          : IconButton(
+              icon: Icon(icon),
+              tooltip: tooltip,
+              onPressed: onPressed,
+            ),
+    );
+  }
+
+  Widget _smallSpinner() {
+    return const SizedBox(
+      width: 20,
+      height: 20,
+      child: CircularProgressIndicator(strokeWidth: 2),
     );
   }
 }

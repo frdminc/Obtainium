@@ -1,119 +1,8 @@
-import 'dart:math';
-
-import 'package:flutter/services.dart';
-
-enum GeneratedFormItemType { textField, dropdown, switch_, subForm }
-
-class GeneratedFormFieldState {
-  final FormFieldDefinition definition;
-  dynamic value;
-  String? error;
-  bool touched;
-
-  GeneratedFormFieldState({
-    required this.definition,
-    this.value,
-    this.error,
-    this.touched = false,
-  });
-}
-
-class FormFieldDefinition {
-  final String key;
-  final String label;
-  final GeneratedFormItemType type;
-  final bool required;
-  final dynamic defaultValue;
-  final int max;
-  final String? hint;
-  final bool password;
-  final TextInputType? textInputType;
-  final List<String>? autoCompleteOptions;
-  final String? helpUrl;
-  final List<MapEntry<String, String>>? opts;
-  final List<String>? disabledOptKeys;
-  final bool disabledSwitch;
-  final List<List<FormFieldDefinition>>? subItems;
-  final List<dynamic> validators;
-  final List<dynamic> belowWidgets;
-
-  const FormFieldDefinition({
-    required this.key,
-    required this.label,
-    required this.type,
-    this.required = true,
-    this.defaultValue,
-    this.max = 1,
-    this.hint,
-    this.password = false,
-    this.textInputType,
-    this.autoCompleteOptions,
-    this.helpUrl,
-    this.opts,
-    this.disabledOptKeys,
-    this.disabledSwitch = false,
-    this.subItems,
-    this.validators = const [],
-    this.belowWidgets = const [],
-  });
-
-  GeneratedFormItem toGeneratedFormItem() {
-    switch (type) {
-      case GeneratedFormItemType.textField:
-        return GeneratedFormTextField(
-          key,
-          label: label,
-          belowWidgets: belowWidgets,
-          value: defaultValue,
-          additionalValidators: List.from(validators),
-          required: required,
-          max: max,
-          hint: hint,
-          password: password,
-          textInputType: textInputType,
-          autoCompleteOptions: autoCompleteOptions,
-          helpUrl: helpUrl,
-        );
-      case GeneratedFormItemType.dropdown:
-        return GeneratedFormDropdown(
-          key,
-          opts,
-          label: label,
-          belowWidgets: belowWidgets,
-          value: defaultValue,
-          disabledOptKeys: disabledOptKeys,
-          additionalValidators: List.from(validators),
-        );
-      case GeneratedFormItemType.switch_:
-        return GeneratedFormSwitch(
-          key,
-          label: label,
-          belowWidgets: belowWidgets,
-          value: defaultValue ?? false,
-          disabled: disabledSwitch,
-          additionalValidators: List.from(validators),
-        );
-      case GeneratedFormItemType.subForm:
-        return GeneratedFormSubForm(
-          key,
-          subItems
-                  ?.map(
-                    (row) => row.map((d) => d.toGeneratedFormItem()).toList(),
-                  )
-                  .toList() ??
-              [],
-          label: label,
-          belowWidgets: belowWidgets,
-          value: defaultValue,
-        );
-    }
-  }
-}
+import 'package:flutter/widgets.dart';
 
 abstract class GeneratedFormItem {
   late String key;
   late String label;
-  late List<dynamic> belowWidgets;
   late dynamic value;
   List<dynamic> additionalValidators;
   dynamic ensureType(dynamic val);
@@ -122,71 +11,9 @@ abstract class GeneratedFormItem {
   GeneratedFormItem(
     this.key, {
     this.label = 'Input',
-    this.belowWidgets = const [],
     this.value,
     this.additionalValidators = const [],
   });
-
-  FormFieldDefinition toDefinition() {
-    if (this is GeneratedFormTextField) {
-      final self = this as GeneratedFormTextField;
-      return FormFieldDefinition(
-        key: key,
-        label: label,
-        type: GeneratedFormItemType.textField,
-        required: self.required,
-        defaultValue: value,
-        max: self.max,
-        hint: self.hint,
-        password: self.password,
-        textInputType: self.textInputType,
-        autoCompleteOptions: self.autoCompleteOptions,
-        helpUrl: self.helpUrl,
-        validators: List.from(additionalValidators),
-        belowWidgets: List.from(belowWidgets),
-      );
-    }
-    if (this is GeneratedFormDropdown) {
-      final self = this as GeneratedFormDropdown;
-      return FormFieldDefinition(
-        key: key,
-        label: label,
-        type: GeneratedFormItemType.dropdown,
-        defaultValue: value,
-        opts: self.opts,
-        disabledOptKeys: self.disabledOptKeys,
-        validators: List.from(additionalValidators),
-        belowWidgets: List.from(belowWidgets),
-      );
-    }
-    if (this is GeneratedFormSwitch) {
-      final self = this as GeneratedFormSwitch;
-      return FormFieldDefinition(
-        key: key,
-        label: label,
-        type: GeneratedFormItemType.switch_,
-        defaultValue: value ?? false,
-        disabledSwitch: self.disabled,
-        validators: List.from(additionalValidators),
-        belowWidgets: List.from(belowWidgets),
-      );
-    }
-    if (this is GeneratedFormSubForm) {
-      final self = this as GeneratedFormSubForm;
-      return FormFieldDefinition(
-        key: key,
-        label: label,
-        type: GeneratedFormItemType.subForm,
-        defaultValue: value,
-        subItems: self.items
-            .map((row) => row.map((item) => item.toDefinition()).toList())
-            .toList(),
-        validators: List.from(additionalValidators),
-        belowWidgets: List.from(belowWidgets),
-      );
-    }
-    throw Exception('Unknown GeneratedFormItem type: $runtimeType');
-  }
 }
 
 class GeneratedFormTextField extends GeneratedFormItem {
@@ -194,23 +21,22 @@ class GeneratedFormTextField extends GeneratedFormItem {
   final int max;
   final String? hint;
   final bool password;
-  final TextInputType? textInputType;
   final List<String>? autoCompleteOptions;
   final String? helpUrl;
+  final Widget? suffixIcon;
 
   GeneratedFormTextField(
     super.key, {
     super.label,
-    super.belowWidgets,
     String super.value = '',
     List<String? Function(String? value)> super.additionalValidators = const [],
     this.required = true,
     this.max = 1,
     this.hint,
     this.password = false,
-    this.textInputType,
     this.autoCompleteOptions,
     this.helpUrl,
+    this.suffixIcon,
   });
 
   @override
@@ -223,23 +49,21 @@ class GeneratedFormTextField extends GeneratedFormItem {
     return GeneratedFormTextField(
       key,
       label: label,
-      belowWidgets: belowWidgets,
       value: value,
       additionalValidators: List.from(additionalValidators),
       required: required,
       max: max,
       hint: hint,
       password: password,
-      textInputType: textInputType,
       autoCompleteOptions: autoCompleteOptions,
       helpUrl: helpUrl,
+      suffixIcon: suffixIcon,
     );
   }
 }
 
 class GeneratedFormDropdown extends GeneratedFormItem {
   final List<MapEntry<String, String>>? opts;
-  List<String>? disabledOptKeys;
   late bool required;
   final String? helpUrl;
 
@@ -247,9 +71,7 @@ class GeneratedFormDropdown extends GeneratedFormItem {
     super.key,
     this.opts, {
     super.label,
-    super.belowWidgets,
     String super.value = '',
-    this.disabledOptKeys,
     this.required = true,
     this.helpUrl,
     List<String? Function(String? value)> super.additionalValidators = const [],
@@ -266,11 +88,7 @@ class GeneratedFormDropdown extends GeneratedFormItem {
       key,
       opts?.map((e) => MapEntry(e.key, e.value)).toList(),
       label: label,
-      belowWidgets: belowWidgets,
       value: value,
-      disabledOptKeys: disabledOptKeys != null
-          ? List.from(disabledOptKeys!)
-          : null,
       required: required,
       helpUrl: helpUrl,
       additionalValidators: List.from(additionalValidators),
@@ -280,13 +98,14 @@ class GeneratedFormDropdown extends GeneratedFormItem {
 
 class GeneratedFormSwitch extends GeneratedFormItem {
   bool disabled;
+  final List<String> mutuallyExclusiveWith;
 
   GeneratedFormSwitch(
     super.key, {
     super.label,
-    super.belowWidgets,
     bool super.value = false,
     this.disabled = false,
+    this.mutuallyExclusiveWith = const [],
     List<String? Function(bool value)> super.additionalValidators = const [],
   });
 
@@ -302,9 +121,9 @@ class GeneratedFormSwitch extends GeneratedFormItem {
     return GeneratedFormSwitch(
       key,
       label: label,
-      belowWidgets: belowWidgets,
       value: value,
       disabled: disabled,
+      mutuallyExclusiveWith: List.from(mutuallyExclusiveWith),
       additionalValidators: List.from(additionalValidators),
     );
   }
@@ -324,6 +143,43 @@ List<List<GeneratedFormItem>> cloneFormItems(
   return clonedItems;
 }
 
+class GeneratedFormSlider extends GeneratedFormItem {
+  /// Maps each slider stop's value to a label. Labels are either translation
+  /// keys or plain numeric counts (resolved by the renderer with the
+  /// pluralized [numericLabelUnitKey] string).
+  final List<MapEntry<String, String>>? opts;
+  final String numericLabelUnitKey;
+  late bool required;
+
+  GeneratedFormSlider(
+    super.key,
+    this.opts, {
+    super.label,
+    String super.value = '',
+    this.required = true,
+    this.numericLabelUnitKey = 'day',
+    List<String? Function(String? value)> super.additionalValidators = const [],
+  });
+
+  @override
+  String ensureType(val) {
+    return val.toString();
+  }
+
+  @override
+  GeneratedFormSlider clone() {
+    return GeneratedFormSlider(
+      key,
+      opts?.map((e) => MapEntry(e.key, e.value)).toList(),
+      label: label,
+      value: value,
+      required: required,
+      numericLabelUnitKey: numericLabelUnitKey,
+      additionalValidators: List.from(additionalValidators),
+    );
+  }
+}
+
 class GeneratedFormSubForm extends GeneratedFormItem {
   final List<List<GeneratedFormItem>> items;
 
@@ -331,7 +187,6 @@ class GeneratedFormSubForm extends GeneratedFormItem {
     super.key,
     this.items, {
     super.label,
-    super.belowWidgets,
     super.value = const [],
   });
 
@@ -347,21 +202,23 @@ class GeneratedFormSubForm extends GeneratedFormItem {
       key,
       cloneFormItems(items),
       label: label,
-      belowWidgets: belowWidgets,
       value: value,
     );
   }
 }
 
-int generateDeterministicId(
-  int seed1, {
-  int seed2 = 0,
-  int seed3 = 0,
-  int max = 10000,
-}) {
-  final int combinedSeed = seed1.hashCode ^ seed2.hashCode ^ seed3.hashCode;
-  final Random random = Random(combinedSeed);
-  return random.nextInt(max);
+/// A non-input section label rendered between form rows. [id] can be used to
+/// scroll a form to the section (via [GlobalObjectKey]).
+class GeneratedFormHeader extends GeneratedFormItem {
+  final String? id;
+
+  GeneratedFormHeader({this.id, required super.label}) : super('');
+
+  @override
+  dynamic ensureType(val) => val;
+
+  @override
+  GeneratedFormHeader clone() => GeneratedFormHeader(id: id, label: label);
 }
 
 Map<String, dynamic> getDefaultValuesFromFormItems(
@@ -370,6 +227,7 @@ Map<String, dynamic> getDefaultValuesFromFormItems(
   final entries = <MapEntry<String, dynamic>>[];
   for (final row in items) {
     for (final el in row) {
+      if (el is GeneratedFormHeader) continue;
       if (el is GeneratedFormSwitch) {
         entries.add(MapEntry(el.key, el.value ?? false));
       } else if (el is GeneratedFormSubForm) {

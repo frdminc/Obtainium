@@ -1,30 +1,18 @@
 import 'dart:async';
-import 'dart:math';
 
-import 'package:hsluv/hsluv.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:obtainium/custom_errors.dart';
 import 'package:obtainium/components/generated_form_model.dart';
-import 'package:obtainium/components/settings_widgets.dart';
+import 'package:obtainium/components/ui_widgets.dart';
 import 'package:obtainium/providers/settings_provider.dart';
+import 'package:obtainium/theme.dart';
 import 'package:flutter_typeahead/flutter_typeahead.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 export 'generated_form_model.dart';
-
-Color generateRandomLightColor() {
-  final randomSeed = Random().nextInt(120);
-  final goldenAngle = 180 * (3 - sqrt(5));
-  final double hue = randomSeed * goldenAngle;
-  final List<double> rgbValuesDbl = Hsluv.hpluvToRgb([hue, 100, 70]);
-  final List<int> rgbValues = rgbValuesDbl
-      .map((rgb) => (rgb * 255).toInt())
-      .toList();
-  return Color.fromARGB(255, rgbValues[0], rgbValues[1], rgbValues[2]);
-}
 
 typedef OnValueChanges =
     void Function(Map<String, dynamic> values, bool valid, bool isBuilding);
@@ -35,28 +23,59 @@ class GeneratedForm extends StatefulWidget {
     required this.items,
     required this.onValueChanges,
     this.tileMode = false,
+    this.noTilePadding = false,
+    this.autofocusFirstTextField = false,
+    this.joinedTiles = true,
   });
 
   final List<List<GeneratedFormItem>> items;
   final OnValueChanges onValueChanges;
 
   final bool tileMode;
+  final bool noTilePadding;
+  final bool joinedTiles;
+
+  /// On TV, focuses the first text field's wrapper when the form is built so
+  /// pages do not open without a focus ring.
+  final bool autofocusFirstTextField;
 
   @override
   State<GeneratedForm> createState() => _GeneratedFormState();
 }
 
-class _TVTextFieldFocus extends StatefulWidget {
-  final Widget child;
-  final FocusNode textFocusNode;
-
-  const _TVTextFieldFocus({required this.child, required this.textFocusNode});
-
-  @override
-  State<_TVTextFieldFocus> createState() => _TVTextFieldFocusState();
+/// Whether a text field currently owns focus with the keyboard open.
+///
+/// Page-level [PopScope]s that react to BACK by navigating away should check
+/// this first: while editing, the first BACK press is consumed by
+/// [TvTextFieldFocus] to dismiss the on-screen keyboard, but the framework
+/// notifies every registered `PopScope` on the route, so without this guard a
+/// "save on leave" page would exit at the same time.
+bool isEditingTextField() {
+  final context = FocusManager.instance.primaryFocus?.context;
+  if (context == null) return false;
+  return context.widget is EditableText ||
+      context.findAncestorWidgetOfExactType<EditableText>() != null;
 }
 
-class _TVTextFieldFocusState extends State<_TVTextFieldFocus> {
+class TvTextFieldFocus extends StatefulWidget {
+  final Widget child;
+  final FocusNode textFocusNode;
+  final double borderRadius;
+  final bool autofocus;
+
+  const TvTextFieldFocus({
+    super.key,
+    required this.child,
+    required this.textFocusNode,
+    this.borderRadius = 4,
+    this.autofocus = false,
+  });
+
+  @override
+  State<TvTextFieldFocus> createState() => _TvTextFieldFocusState();
+}
+
+class _TvTextFieldFocusState extends State<TvTextFieldFocus> {
   final FocusNode _outerFocus = FocusNode();
   bool _activated = false;
 
@@ -64,10 +83,15 @@ class _TVTextFieldFocusState extends State<_TVTextFieldFocus> {
   void initState() {
     super.initState();
     widget.textFocusNode.addListener(_onTextFocusChange);
+    if (widget.autofocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _outerFocus.requestFocus();
+      });
+    }
   }
 
   @override
-  void didUpdateWidget(covariant _TVTextFieldFocus oldWidget) {
+  void didUpdateWidget(covariant TvTextFieldFocus oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.textFocusNode != oldWidget.textFocusNode) {
       oldWidget.textFocusNode.removeListener(_onTextFocusChange);
@@ -91,81 +115,57 @@ class _TVTextFieldFocusState extends State<_TVTextFieldFocus> {
 
   @override
   Widget build(BuildContext context) {
-    return Focus(
-      focusNode: _outerFocus,
-      onKeyEvent: (node, event) {
-        if (event is KeyDownEvent &&
-            (event.logicalKey == LogicalKeyboardKey.select ||
-                event.logicalKey == LogicalKeyboardKey.enter)) {
-          setState(() => _activated = true);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            widget.textFocusNode.requestFocus();
-          });
-          return KeyEventResult.handled;
+    return PopScope(
+      canPop: !_activated,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && _activated) {
+          setState(() => _activated = false);
+          widget.textFocusNode.unfocus();
+          _outerFocus.requestFocus();
         }
-        return KeyEventResult.ignored;
       },
-      child: ListenableBuilder(
-        listenable: _outerFocus,
-        builder: (context, child) => Container(
-          decoration: _outerFocus.hasFocus && !_activated
-              ? BoxDecoration(
-                  border: Border.all(
-                    color: Theme.of(context).colorScheme.primary,
-                    width: 2,
-                  ),
-                  borderRadius: BorderRadius.circular(4),
-                )
-              : null,
-          child: ExcludeFocus(excluding: !_activated, child: widget.child),
+      child: Focus(
+        focusNode: _outerFocus,
+        onKeyEvent: (node, event) {
+          if (event is KeyDownEvent &&
+              (event.logicalKey == LogicalKeyboardKey.select ||
+                  event.logicalKey == LogicalKeyboardKey.enter)) {
+            setState(() => _activated = true);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              widget.textFocusNode.requestFocus();
+            });
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: ListenableBuilder(
+          listenable: _outerFocus,
+          builder: (context, child) => Container(
+            decoration: _outerFocus.hasFocus && !_activated
+                ? BoxDecoration(
+                    border: Border.all(
+                      color: Theme.of(context).colorScheme.primary,
+                      width: 2,
+                    ),
+                    borderRadius: BorderRadius.circular(widget.borderRadius),
+                  )
+                : null,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(widget.borderRadius),
+              child: ExcludeFocus(excluding: !_activated, child: widget.child),
+            ),
+          ),
         ),
       ),
     );
   }
 }
 
-class _FormSwitchRow extends StatelessWidget {
-  const _FormSwitchRow({
-    required this.item,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final GeneratedFormSwitch item;
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Flexible(
-          child: Text(
-            tr(item.label),
-            style: Theme.of(context).textTheme.bodyLarge,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Switch(
-          value: value,
-          onChanged: item.disabled
-              ? null
-              : hapticSwitchOnChanged(context, onChanged!),
-        ),
-      ],
-    );
-  }
-}
-
 class _GeneratedFormState extends State<GeneratedForm> {
   Map<String, dynamic> values = {};
-  late List<List<Widget>> formInputs;
-  Key? initKey;
-  int? _itemsHash;
-  int _subFormGenerationCount = 0;
-  final List<TextEditingController> _textControllers = [];
-  final List<GlobalKey<FormFieldState>> _fieldKeys = [];
+  final Map<String, TextEditingController> _textControllers = {};
+  final Map<String, GlobalKey<FormFieldState>> _fieldKeys = {};
+  final Map<String, int> _subFormGenerations = {};
 
   InputDecoration _fieldDecoration({
     required String labelText,
@@ -175,19 +175,14 @@ class _GeneratedFormState extends State<GeneratedForm> {
     return InputDecoration(
       labelText: labelText,
       hintText: hintText,
-      filled: widget.tileMode ? false : null,
-      border: widget.tileMode ? InputBorder.none : null,
-      enabledBorder: widget.tileMode ? InputBorder.none : null,
-      focusedBorder: widget.tileMode ? InputBorder.none : null,
       suffixIcon: suffixIcon,
+      suffixIconConstraints: widget.tileMode
+          ? const BoxConstraints(minWidth: 0, minHeight: 0)
+          : null,
     );
   }
 
-  Widget? _buildHelpSuffixIcon(
-    String label,
-    String? helpUrl,
-    List<dynamic> belowWidgets,
-  ) {
+  Widget? _buildHelpSuffixIcon(String? helpUrl) {
     if (helpUrl != null) {
       return IconButton(
         icon: const Icon(Icons.open_in_new),
@@ -197,45 +192,50 @@ class _GeneratedFormState extends State<GeneratedForm> {
         ),
       );
     }
-    if (belowWidgets.isNotEmpty) {
-      return IconButton(
-        icon: const Icon(Icons.help_outline),
-        tooltip: tr('about'),
-        onPressed: () => showHelpDialog(
-          context,
-          title: label,
-          content: belowWidgets.cast<Widget>(),
-        ),
-      );
-    }
     return null;
   }
 
   void notifyFormChange({bool forceInvalid = false, bool isBuilding = false}) {
     final Map<String, dynamic> returnValues = values;
     var valid = true;
-    for (final key in _fieldKeys) {
+    // Validity is computed even for the initial post-frame (isBuilding) pass:
+    // FormFieldState.isValid is synchronous, so the fields are already mounted.
+    // Callers use isBuilding to skip side effects, but the reported validity
+    // must be real (e.g. GeneratedFormModal enables its primary action).
+    for (final key in _fieldKeys.values) {
       valid = valid && key.currentState?.isValid == true;
     }
     if (forceInvalid) {
       valid = false;
     }
     widget.onValueChanges(returnValues, valid, isBuilding);
-    setState(() {});
   }
 
-  Widget _initTextField(GeneratedFormTextField formItem) {
-    final formFieldKey = GlobalKey<FormFieldState>();
-    _fieldKeys.add(formFieldKey);
-    final ctrl = TextEditingController(text: values[formItem.key]);
-    _textControllers.add(ctrl);
+  String? get _firstTextFieldKey {
+    for (final row in widget.items) {
+      for (final item in row) {
+        if (item is GeneratedFormTextField) return item.key;
+      }
+    }
+    return null;
+  }
+
+  Widget _buildTextField(GeneratedFormTextField formItem) {
+    final fieldKey = formItem.key;
+    final formFieldKey = _fieldKeys.putIfAbsent(
+      fieldKey,
+      () => GlobalKey<FormFieldState>(),
+    );
+    final ctrl = _textControllers.putIfAbsent(
+      fieldKey,
+      () => TextEditingController(text: values[fieldKey]?.toString() ?? ''),
+    );
     return TypeAheadField<String>(
       controller: ctrl,
       builder: (context, controller, focusNode) {
         final textField = TextFormField(
           controller: ctrl,
           focusNode: focusNode,
-          keyboardType: formItem.textInputType,
           obscureText: formItem.password,
           autocorrect: !formItem.password,
           enableSuggestions: !formItem.password,
@@ -243,46 +243,57 @@ class _GeneratedFormState extends State<GeneratedForm> {
           autovalidateMode: AutovalidateMode.onUserInteraction,
           onChanged: (value) {
             setState(() {
-              values[formItem.key] = value;
+              values[fieldKey] = value;
               notifyFormChange();
             });
           },
           decoration: _fieldDecoration(
             labelText: tr(formItem.label) + (formItem.required ? ' *' : ''),
             hintText: formItem.hint,
-            suffixIcon: _buildHelpSuffixIcon(
-              tr(formItem.label),
-              formItem.helpUrl,
-              formItem.belowWidgets,
-            ),
+            suffixIcon:
+                formItem.suffixIcon ?? _buildHelpSuffixIcon(formItem.helpUrl),
           ),
           minLines: formItem.max <= 1 ? null : formItem.max,
           maxLines: formItem.max <= 1 ? 1 : formItem.max,
           validator: (value) {
             if (formItem.required && (value == null || value.trim().isEmpty)) {
-              return '${tr(formItem.label)} ${tr('requiredInBrackets')}';
+              return '${tr(formItem.label)} ${tr('requiredInBrackets')}\n';
             }
             for (var validator in formItem.additionalValidators) {
               final String? result = validator(value);
               if (result != null) {
-                return result;
+                return '$result\n';
               }
             }
             return null;
           },
         );
         if (context.read<SettingsProvider>().isTV) {
-          return _TVTextFieldFocus(textFocusNode: focusNode, child: textField);
+          return TvTextFieldFocus(
+            textFocusNode: focusNode,
+            autofocus:
+                widget.autofocusFirstTextField &&
+                formItem.key == _firstTextFieldKey,
+            child: textField,
+          );
         }
         return textField;
       },
       itemBuilder: (context, value) {
         return ListTile(title: Text(value));
       },
+      decorationBuilder: (context, child) => LegacyMaterialBridge(
+        child: Material(
+          type: MaterialType.card,
+          elevation: 4,
+          borderRadius: BorderRadius.circular(AppRadii.xs),
+          child: child,
+        ),
+      ),
       onSelected: (value) {
         ctrl.text = value;
         setState(() {
-          values[formItem.key] = value;
+          values[fieldKey] = value;
           notifyFormChange();
         });
       },
@@ -295,103 +306,103 @@ class _GeneratedFormState extends State<GeneratedForm> {
     );
   }
 
-  Widget _initDropdown(GeneratedFormDropdown formItem) {
+  Widget _buildDropdown(GeneratedFormDropdown formItem) {
     if (formItem.opts == null || formItem.opts!.isEmpty) {
       return Text(tr('dropdownNoOptsError'));
     }
-    return DropdownButtonFormField(
-      decoration: _fieldDecoration(
-        labelText: tr(formItem.label) + (formItem.required ? ' *' : ''),
-        suffixIcon: _buildHelpSuffixIcon(
-          tr(formItem.label),
-          formItem.helpUrl,
-          formItem.belowWidgets,
+    return TvFocusRing(
+      borderRadius: AppRadii.medium,
+      child: DropdownButtonFormField(
+        decoration: _fieldDecoration(
+          labelText: tr(formItem.label) + (formItem.required ? ' *' : ''),
+          suffixIcon: _buildHelpSuffixIcon(formItem.helpUrl),
         ),
+        initialValue: values[formItem.key],
+        items: formItem.opts!.map((e2) {
+          return DropdownMenuItem(value: e2.key, child: Text(tr(e2.value)));
+        }).toList(),
+        onChanged: (value) {
+          setState(() {
+            values[formItem.key] = value ?? values[formItem.key];
+            notifyFormChange();
+          });
+        },
       ),
+    );
+  }
+
+  Widget _buildSlider(GeneratedFormSlider formItem) {
+    return _SliderFormItem(
+      formItem: formItem,
       initialValue: values[formItem.key],
-      items: formItem.opts!.map((e2) {
-        final enabled = formItem.disabledOptKeys?.contains(e2.key) != true;
-        return DropdownMenuItem(
-          value: e2.key,
-          enabled: enabled,
-          child: Opacity(opacity: enabled ? 1 : 0.5, child: Text(tr(e2.value))),
-        );
-      }).toList(),
-      onChanged: (value) {
+      onCommit: (value) {
         setState(() {
-          values[formItem.key] = value ?? values[formItem.key];
+          values[formItem.key] = value;
           notifyFormChange();
         });
       },
     );
   }
 
-  void _initSubForm(GeneratedFormSubForm formItem) {
-    values[formItem.key] = [];
+  /// Expands the sub-form's saved entries into [values], filling any missing
+  /// keys with the item defaults.
+  void _initSubFormValues(GeneratedFormSubForm formItem) {
+    final List<Map<String, dynamic>> entries = [];
     final initValue = formItem.value;
-    if (initValue is! List) return;
-    for (Map<String, dynamic> v in initValue.cast<Map<String, dynamic>>()) {
-      final fullDefaults = getDefaultValuesFromFormItems(formItem.items);
-      for (var element in v.entries) {
-        fullDefaults[element.key] = element.value;
+    if (initValue is List) {
+      for (Map<String, dynamic> v in initValue.cast<Map<String, dynamic>>()) {
+        final fullDefaults = getDefaultValuesFromFormItems(formItem.items);
+        for (var element in v.entries) {
+          fullDefaults[element.key] = element.value;
+        }
+        entries.add(fullDefaults);
       }
-      values[formItem.key].add(fullDefaults);
     }
+    values[formItem.key] = entries;
   }
 
-  int _computeItemsHash(List<List<GeneratedFormItem>> items) {
+  /// Signature of the form's structure, used to detect when [values] and the
+  /// field controllers must be re-initialized after a widget update.
+  int _itemsSignature(List<List<GeneratedFormItem>> items) {
     return Object.hashAll(
-      items.expand(
-        (row) => row.map(
-          // Text fields are driven by their own TextEditingController; folding
-          // their live value into this hash would reinitialize the form (and
-          // drop keyboard focus) on every keystroke, since the parent mirrors
-          // the typed value back into the item's `value`. Structural changes
-          // still reinitialize via a changed widget key. Other item types keep
-          // their value in the hash so external changes are reflected.
-          (e) => e is GeneratedFormTextField
-              ? Object.hash(e.key, e.runtimeType)
-              : Object.hash(e.key, e.value),
-        ),
-      ),
+      items.expand((row) => row.map((e) => Object.hash(e.key, e.runtimeType))),
     );
   }
 
   void _initFormData() {
-    initKey = widget.key;
-    _itemsHash = _computeItemsHash(widget.items);
-    for (final c in _textControllers) {
+    for (final c in _textControllers.values) {
       c.dispose();
     }
     _textControllers.clear();
     _fieldKeys.clear();
-    values.clear();
-    for (var row in widget.items) {
-      for (var e in row) {
-        values[e.key] = e.value;
+    _subFormGenerations.clear();
+    values = {
+      for (final row in widget.items)
+        for (final item in row)
+          if (item is! GeneratedFormHeader) item.key: item.value,
+    };
+    _normalizeExclusiveSwitches();
+    for (final row in widget.items) {
+      for (final item in row) {
+        if (item is GeneratedFormSubForm) {
+          _initSubFormValues(item);
+        }
       }
     }
+  }
 
-    formInputs = widget.items.asMap().entries.map((row) {
-      return row.value.asMap().entries.map((e) {
-        final formItem = e.value;
-        if (formItem is GeneratedFormTextField) {
-          return _initTextField(formItem);
-        } else if (formItem is GeneratedFormDropdown) {
-          return _initDropdown(formItem);
-        } else if (formItem is GeneratedFormSubForm) {
-          _initSubForm(formItem);
-          return Container();
-        } else if (formItem is GeneratedFormSwitch) {
-          return const SizedBox.shrink();
-        } else {
-          throw ObtainiumError(
-            'Unrecognized form item type: ${formItem.runtimeType}',
-            unexpected: true,
-          );
+  bool _normalizeExclusiveSwitches() {
+    var changed = false;
+    for (final item in widget.items.expand((row) => row).toList().reversed) {
+      if (item is! GeneratedFormSwitch || values[item.key] != true) continue;
+      for (final key in item.mutuallyExclusiveWith) {
+        if (values[key] == true) {
+          values[key] = false;
+          changed = true;
         }
-      }).toList();
-    }).toList();
+      }
+    }
+    return changed;
   }
 
   @override
@@ -399,6 +410,7 @@ class _GeneratedFormState extends State<GeneratedForm> {
     super.initState();
     _initFormData();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       notifyFormChange(isBuilding: true);
     });
   }
@@ -406,10 +418,45 @@ class _GeneratedFormState extends State<GeneratedForm> {
   @override
   void didUpdateWidget(covariant GeneratedForm oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.key != initKey ||
-        _computeItemsHash(widget.items) != _itemsHash) {
+    if (_itemsSignature(widget.items) != _itemsSignature(oldWidget.items)) {
       _initFormData();
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        notifyFormChange(isBuilding: true);
+      });
+      return;
+    }
+    // Sync item-level default changes (e.g. a search field whose prefill
+    // depends on another field's host) without resetting the whole form.
+    final oldValues = <String, dynamic>{
+      for (final row in oldWidget.items)
+        for (final item in row) item.key: item.value,
+    };
+    var changed = false;
+    for (final row in widget.items) {
+      for (final item in row) {
+        if (!oldValues.containsKey(item.key) ||
+            oldValues[item.key] == item.value) {
+          continue;
+        }
+        if (item is GeneratedFormTextField) {
+          values[item.key] = item.value;
+          final controller = _textControllers[item.key];
+          final text = item.value?.toString() ?? '';
+          if (controller != null && controller.text != text) {
+            controller.text = text;
+          }
+          changed = true;
+        } else if (item is GeneratedFormSwitch) {
+          values[item.key] = item.value;
+          changed = true;
+        }
+      }
+    }
+    changed = _normalizeExclusiveSwitches() || changed;
+    if (changed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         notifyFormChange(isBuilding: true);
       });
     }
@@ -417,149 +464,225 @@ class _GeneratedFormState extends State<GeneratedForm> {
 
   @override
   void dispose() {
-    for (final c in _textControllers) {
+    for (final c in _textControllers.values) {
       c.dispose();
     }
     _fieldKeys.clear();
     super.dispose();
   }
 
-  Widget _buildSubForm(GeneratedFormSubForm item, String fieldKey) {
-    final List<Widget> subformColumn = [];
+  Widget _buildSubForm(
+    GeneratedFormSubForm item,
+    String fieldKey, {
+    bool isFirst = true,
+    bool isLast = true,
+  }) {
     final compact = item.items.length == 1 && item.items[0].length == 1;
-    for (int i = 0; i < values[fieldKey].length; i++) {
-      final internalFormKey = ValueKey(
-        generateDeterministicId(
-          values[fieldKey].length,
-          seed2: i,
-          seed3: _subFormGenerationCount,
-        ),
-      );
-      subformColumn.add(
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (!compact) const SizedBox(height: 16),
-            if (!compact)
-              Text(
-                '${tr(item.label)} (${i + 1})',
-                style: Theme.of(
-                  context,
-                ).textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.bold),
-              ),
-            if (!compact) const SizedBox(height: 16),
-            GeneratedForm(
-              key: internalFormKey,
-              items: cloneFormItems(item.items)
-                  .map(
-                    (x) => x.map((y) {
-                      y.value = values[fieldKey]?[i]?[y.key];
-                      y.key = '${y.key.toString()},$internalFormKey';
-                      return y;
-                    }).toList(),
-                  )
-                  .toList(),
-              onValueChanges: (subValues, valid, isBuilding) {
-                final cleaned = subValues.map(
-                  (key, value) => MapEntry(key.split(',')[0], value),
-                );
-                if (valid) {
-                  values[fieldKey]?[i] = cleaned;
-                }
-                notifyFormChange(forceInvalid: !valid, isBuilding: isBuilding);
-              },
-            ),
-            const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton.icon(
-                  style: TextButton.styleFrom(
-                    foregroundColor: Theme.of(context).colorScheme.error,
+    final List<Map<String, dynamic>> entries =
+        values[fieldKey] as List<Map<String, dynamic>>;
+    final n = entries.length;
+    // Bumping the generation changes every child's key, so all entries are
+    // re-initialized from [values] after a structural add/remove instead of
+    // reusing another entry's field state.
+    final generation = _subFormGenerations[fieldKey] ?? 0;
+    final List<Widget> cards = [];
+    for (int i = 0; i < n; i++) {
+      final isLastEntry = i == n - 1;
+      cards.add(
+        ConnectedCard(
+          isFirst: i == 0 ? isFirst : false,
+          isLast: isLastEntry ? isLast : false,
+          padding: null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (!compact) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                  child: Text(
+                    '${tr(item.label)} (${i + 1})',
+                    style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
-                  onPressed: (values[fieldKey].length > 0)
-                      ? () {
-                          final temp = List.from(values[fieldKey]);
-                          temp.removeAt(i);
-                          values[fieldKey] = List.from(temp);
-                          _subFormGenerationCount++;
-                          notifyFormChange();
-                        }
-                      : null,
-                  label: Text('${tr(item.label)} (${i + 1})'),
-                  icon: const Icon(Icons.delete_outline_rounded),
                 ),
+                const SizedBox(height: AppSpacings.elementGap),
               ],
-            ),
-          ],
+              GeneratedForm(
+                key: ValueKey('$fieldKey#$i#$generation'),
+                noTilePadding: widget.noTilePadding,
+                items: cloneFormItems(item.items)
+                    .map(
+                      (x) => x.map((y) {
+                        y.value = entries[i][y.key];
+                        return y;
+                      }).toList(),
+                    )
+                    .toList(),
+                onValueChanges: (subValues, valid, isBuilding) {
+                  if (valid) {
+                    entries[i] = subValues;
+                  }
+                  notifyFormChange(
+                    forceInvalid: !valid,
+                    isBuilding: isBuilding,
+                  );
+                },
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
+                  children: [
+                    IconButton(
+                      style: IconButton.styleFrom(
+                        foregroundColor: Theme.of(context).colorScheme.error,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: tr('remove'),
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      onPressed: () {
+                        final temp = List<Map<String, dynamic>>.from(entries);
+                        temp.removeAt(i);
+                        values[fieldKey] = temp;
+                        _subFormGenerations[fieldKey] = generation + 1;
+                        setState(() {});
+                        notifyFormChange();
+                      },
+                    ),
+                    const Spacer(),
+                    if (isLastEntry)
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          foregroundColor: Theme.of(
+                            context,
+                          ).colorScheme.primary,
+                        ),
+                        onPressed: () {
+                          entries.add(
+                            getDefaultValuesFromFormItems(item.items),
+                          );
+                          _subFormGenerations[fieldKey] = generation + 1;
+                          setState(() {});
+                          notifyFormChange();
+                        },
+                        icon: const Icon(Icons.add),
+                        label: Text(tr(item.label)),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
-    subformColumn.add(
-      Padding(
-        padding: const EdgeInsets.only(bottom: 0, top: 12),
-        child: Row(
-          children: [
-            Expanded(
-              child: FilledButton.tonalIcon(
-                onPressed: () {
-                  values[fieldKey].add(
-                    getDefaultValuesFromFormItems(item.items),
-                  );
-                  _subFormGenerationCount++;
-                  notifyFormChange();
-                },
-                icon: const Icon(Icons.add),
-                label: Text(tr(item.label)),
-              ),
+    if (n == 0) {
+      cards.add(
+        ConnectedCard(
+          isFirst: isFirst,
+          isLast: isLast,
+          padding: null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Row(
+              children: [
+                const Spacer(),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Theme.of(context).colorScheme.primary,
+                  ),
+                  onPressed: () {
+                    entries.add(getDefaultValuesFromFormItems(item.items));
+                    _subFormGenerations[fieldKey] = generation + 1;
+                    setState(() {});
+                    notifyFormChange();
+                  },
+                  icon: const Icon(Icons.add),
+                  label: Text(tr(item.label)),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpacings.connectedGap,
+      children: cards,
+    );
+  }
+
+  Widget _buildHeader(GeneratedFormHeader item) {
+    final header = SectionHeader(
+      tr(item.label),
+      padding: const EdgeInsets.only(
+        top: AppSpacings.xl,
+        bottom: AppSpacings.sm,
       ),
     );
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Column(children: subformColumn),
+    return item.id == null
+        ? header
+        : KeyedSubtree(key: GlobalObjectKey(item.id!), child: header);
+  }
+
+  Widget _buildItem(
+    GeneratedFormItem item, {
+    required bool isFirst,
+    required bool isLast,
+  }) {
+    if (item is GeneratedFormHeader) return _buildHeader(item);
+    if (item is GeneratedFormTextField) return _buildTextField(item);
+    if (item is GeneratedFormDropdown) return _buildDropdown(item);
+    if (item is GeneratedFormSlider) return _buildSlider(item);
+    if (item is GeneratedFormSwitch) {
+      return ToggleTile(
+        label: tr(item.label),
+        value: values[item.key] as bool,
+        noPadding: widget.noTilePadding,
+        onChanged: item.disabled
+            ? null
+            : hapticSwitchOnChanged(context, (value) {
+                setState(() {
+                  values[item.key] = value;
+                  if (value) {
+                    for (final key in item.mutuallyExclusiveWith) {
+                      if (values[key] is bool) values[key] = false;
+                    }
+                  }
+                  notifyFormChange();
+                });
+              }),
+      );
+    }
+    if (item is GeneratedFormSubForm) {
+      return _buildSubForm(item, item.key, isFirst: isFirst, isLast: isLast);
+    }
+    throw ObtainiumError(
+      'Unrecognized form item type: ${item.runtimeType}',
+      unexpected: true,
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final List<List<Widget>> renderedInputs = [
-      for (final row in formInputs) [...row],
-    ];
-    for (var r = 0; r < renderedInputs.length; r++) {
-      for (var e = 0; e < renderedInputs[r].length; e++) {
-        final item = widget.items[r][e];
-        final String fieldKey = item.key;
-        if (item is GeneratedFormSwitch) {
-          renderedInputs[r][e] = _FormSwitchRow(
-            item: item,
-            value: values[fieldKey] as bool,
-            onChanged: item.disabled
-                ? null
-                : (value) {
-                    setState(() {
-                      values[fieldKey] = value;
-                      notifyFormChange();
-                    });
-                  },
-          );
-        } else if (item is GeneratedFormSubForm) {
-          renderedInputs[r][e] = _buildSubForm(item, fieldKey);
-        }
-      }
-    }
-
     final List<Widget> inputRowWidgets = [];
-    renderedInputs.asMap().entries.forEach((rowInputs) {
+    for (var r = 0; r < widget.items.length; r++) {
       final List<Widget> rowItems = [];
-      rowInputs.value.asMap().entries.forEach((rowInput) {
-        if (rowInput.key > 0) {
+      for (var e = 0; e < widget.items[r].length; e++) {
+        if (e > 0) {
           rowItems.add(const SizedBox(width: 20));
         }
-        rowItems.add(Expanded(child: rowInput.value));
-      });
+        rowItems.add(
+          Expanded(
+            child: _buildItem(
+              widget.items[r][e],
+              isFirst: r == 0,
+              isLast: r == widget.items.length - 1,
+            ),
+          ),
+        );
+      }
       inputRowWidgets.add(
         Row(
           mainAxisAlignment: MainAxisAlignment.start,
@@ -567,47 +690,173 @@ class _GeneratedFormState extends State<GeneratedForm> {
           children: rowItems,
         ),
       );
-    });
+    }
 
     if (widget.tileMode) {
       bool isFieldRow(int r) =>
           widget.items[r].isNotEmpty &&
           (widget.items[r][0] is GeneratedFormTextField ||
-              widget.items[r][0] is GeneratedFormDropdown);
+              widget.items[r][0] is GeneratedFormDropdown ||
+              widget.items[r][0] is GeneratedFormSlider);
+      bool isSubFormRow(int r) =>
+          widget.items[r].isNotEmpty &&
+          widget.items[r][0] is GeneratedFormSubForm;
+      bool isHeaderRow(int r) =>
+          widget.items[r].isNotEmpty &&
+          widget.items[r][0] is GeneratedFormHeader;
       final colorScheme = Theme.of(context).colorScheme;
       final n = inputRowWidgets.length;
       final List<Widget> rawTiles = [];
       for (var r = 0; r < n; r++) {
-        final EdgeInsets padding = isFieldRow(r)
-            ? EdgeInsets.zero
-            : const EdgeInsets.symmetric(horizontal: 20, vertical: 8);
-        rawTiles.add(
-          SettingsTile(
-            color: isFieldRow(r)
-                ? colorScheme.surfaceContainerHighest
-                : colorScheme.surfaceContainerLow,
-            padding: padding,
-            child: inputRowWidgets[r],
-          ),
-        );
+        if (isSubFormRow(r) || isHeaderRow(r)) {
+          rawTiles.add(inputRowWidgets[r]);
+        } else {
+          rawTiles.add(
+            ConnectedCard(
+              isFirst: widget.joinedTiles ? r == 0 || isHeaderRow(r - 1) : true,
+              isLast: widget.joinedTiles
+                  ? r == n - 1 || isHeaderRow(r + 1)
+                  : true,
+              color: isFieldRow(r)
+                  ? colorScheme.surfaceContainerHighest
+                  : colorScheme.surfaceContainerLow,
+              child: inputRowWidgets[r],
+            ),
+          );
+        }
       }
-      final children = shapeSettingsTiles(rawTiles);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 3,
-        children: children,
+        spacing: widget.joinedTiles ? AppSpacings.connectedGap : AppSpacings.sm,
+        children: rawTiles,
       );
     }
 
     final List<Widget> children = [];
     for (var r = 0; r < inputRowWidgets.length; r++) {
       if (r > 0) {
-        children.add(const SizedBox(height: 24));
+        children.add(const SizedBox(height: AppSpacings.elementGap));
       }
       children.add(inputRowWidgets[r]);
     }
 
     return Column(children: children);
+  }
+}
+
+/// A discrete-value slider backed by a [GeneratedFormSlider]. Kept as its own
+/// [StatefulWidget] so dragging only rebuilds the slider; the chosen value is
+/// committed to the form when the drag ends (or per step on TV).
+class _SliderFormItem extends StatefulWidget {
+  const _SliderFormItem({
+    required this.formItem,
+    required this.initialValue,
+    required this.onCommit,
+  });
+
+  final GeneratedFormSlider formItem;
+  final dynamic initialValue;
+  final ValueChanged<String> onCommit;
+
+  @override
+  State<_SliderFormItem> createState() => _SliderFormItemState();
+}
+
+class _SliderFormItemState extends State<_SliderFormItem> {
+  late final List<MapEntry<String, String>> opts;
+  late double sliderVal;
+  bool showLabel = true;
+
+  int get _index => sliderVal.round().clamp(0, opts.length - 1);
+
+  String _optLabel(MapEntry<String, String> opt) {
+    final days = int.tryParse(opt.value);
+    return days != null
+        ? plural(widget.formItem.numericLabelUnitKey, days)
+        : tr(opt.value);
+  }
+
+  String get _label => _optLabel(opts[_index]);
+
+  @override
+  void initState() {
+    super.initState();
+    opts = widget.formItem.opts ?? const <MapEntry<String, String>>[];
+    final index = opts.indexWhere((e) => e.key == widget.initialValue);
+    sliderVal = (index >= 0 ? index : 0).toDouble();
+  }
+
+  void _commit() {
+    widget.onCommit(opts[_index].key);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final max = (opts.length - 1).toDouble();
+    final settingsProvider = context.read<SettingsProvider>();
+    final Widget slider = settingsProvider.isTV
+        ? Row(
+            children: [
+              IconButton(
+                icon: const Icon(Icons.remove),
+                onPressed: sliderVal <= 0
+                    ? null
+                    : () {
+                        setState(() {
+                          sliderVal = (sliderVal - 1).clamp(0.0, max);
+                        });
+                        _commit();
+                      },
+              ),
+              Expanded(child: Text(_label, textAlign: TextAlign.center)),
+              IconButton(
+                icon: const Icon(Icons.add),
+                onPressed: sliderVal >= max
+                    ? null
+                    : () {
+                        setState(() {
+                          sliderVal = (sliderVal + 1).clamp(0.0, max);
+                        });
+                        _commit();
+                      },
+              ),
+            ],
+          )
+        : Slider(
+            value: sliderVal,
+            max: max,
+            divisions: opts.length - 1,
+            label: _label,
+            onChanged: (double value) {
+              setState(() {
+                sliderVal = value;
+              });
+            },
+            onChangeStart: (double value) {
+              setState(() {
+                showLabel = false;
+              });
+            },
+            onChangeEnd: (double value) {
+              setState(() {
+                showLabel = true;
+              });
+              _commit();
+            },
+          );
+
+    return Padding(
+      padding: AppPaddings.sliderTile,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          showLabel
+              ? Text('${tr(widget.formItem.label)}: $_label')
+              : const SizedBox(height: 20),
+          slider,
+        ],
+      ),
+    );
   }
 }
 
@@ -622,6 +871,7 @@ class GeneratedFormModal extends StatefulWidget {
     this.singleNullReturnButton,
     this.primaryActionColour,
     this.tileMode = false,
+    this.onValueChanges,
   });
 
   final String title;
@@ -632,6 +882,10 @@ class GeneratedFormModal extends StatefulWidget {
   final String? singleNullReturnButton;
   final Color? primaryActionColour;
   final bool tileMode;
+
+  /// Called in addition to the modal's own state tracking, e.g. so callers
+  /// can rebuild [items] when a field changes.
+  final OnValueChanges? onValueChanges;
 
   @override
   State<GeneratedFormModal> createState() => _GeneratedFormModalState();
@@ -659,6 +913,7 @@ class _GeneratedFormModalState extends State<GeneratedFormModal> {
           if (widget.message.isNotEmpty) const SizedBox(height: 16),
           GeneratedForm(
             tileMode: widget.tileMode,
+            noTilePadding: true,
             items: widget.items,
             onValueChanges: (values, valid, isBuilding) {
               // The callback fires from a post-frame callback (not during
@@ -666,6 +921,7 @@ class _GeneratedFormModalState extends State<GeneratedFormModal> {
               // initial isBuilding pass, which keeps the OK button's validity
               // correct on first render.
               if (!mounted) return;
+              widget.onValueChanges?.call(values, valid, isBuilding);
               setState(() {
                 this.values = values;
                 this.valid = valid;

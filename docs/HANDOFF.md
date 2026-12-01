@@ -328,16 +328,17 @@ browser links), not fleet-orchestration.
 
 ### PR 2 (resubmitted): Auto-confirm import gated by trusted caller
 
-**PR:** [#3073](https://github.com/ImranR98/Obtainium/pull/3073) (draft)
+**PR:** [#3567](https://github.com/ImranR98/Obtainium/pull/3567) (supersedes #3073)
 **Branch:** `pr/confirm-import-trusted`
-**Depends on:** #3071
+**Depends on:** [#3566](https://github.com/ImranR98/Obtainium/pull/3566) (supersedes #3071)
 
-Replaces the withdrawn #3072. `confirm=true` now only takes effect when the
-intent came from a privileged caller (ADB shell / `am start`), detected via
-`Activity.referrer == null` in `MainActivity.kt`. Browser links always set a
-non-null referrer, so phishing links can't bypass the dialog. When privileged,
-`MainActivity.kt` appends `confirmedBy=system` to the URI — Dart checks for this
-marker.
+Replaces the withdrawn #3072 and stale #3073. `confirm=true` only takes effect
+when the intent came from ADB shell (`adb shell am start` on Android 11+ / API 30+),
+verified via `Activity.referrer` matching `android-app://com.android.shell` with no
+`EXTRA_REFERRER` / `EXTRA_REFERRER_NAME` extras (both app/browser referrers and
+`null` referrers are rejected, and any incoming `confirmedBy` query parameter is
+stripped first). When privileged, `MainActivity.kt` appends `confirmedBy=system`
+to the URI — Dart checks for this marker.
 
 **Files:** `lib/pages/home.dart` (~8 lines)
 

@@ -4,15 +4,17 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:obtainium/custom_errors.dart';
 import 'package:obtainium/main.dart';
 
 import 'package:obtainium/providers/apps_provider.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
+import 'package:obtainium/providers/document_tree_bridge.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/services/dcl_support.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,10 +23,12 @@ import 'package:shared_storage/shared_storage.dart' as saf;
 const String obtainiumTempId = 'imranr98_obtainium_github.com';
 const String obtainiumId = 'dev.imranr.obtainium';
 const String obtainiumUrl = 'https://github.com/frdminc/Obtainium';
-const Color obtainiumThemeColor = Color(0xFF6438B5);
 
-String lowerCaseUnlessLang(String str, String lang) =>
-    currentLanguageCode == lang ? str : str.toLowerCase();
+/// Sentinel stored as the export directory on devices without a document-tree
+/// picker (typically TVs): exports go to `Downloads/Obtainium/` through
+/// MediaStore instead of a user-picked SAF tree.
+const String kDownloadsExportDir = 'tv-downloads:';
+const Color obtainiumThemeColor = Color(0xFF6438B5);
 
 Locale? tryParseLocale(String? localeString) {
   if (localeString == null) return null;
@@ -45,7 +49,7 @@ Locale? tryParseLocale(String? localeString) {
   return null;
 }
 
-enum InstallerMode { system, shizuku, external }
+enum InstallerMode { system, shizuku, external, root }
 
 enum GroupByMode { none, category, source }
 
@@ -57,11 +61,21 @@ enum SortOrderSettings { ascending, descending }
 
 enum ColourSchemeMode { standard, vibrant, expressive, materialYou }
 
+enum ActionBannerMode { all, updatesOnly, none }
+
+/// How much vertical space each app row uses in the app list.
+enum AppListDensity { standard, compact, dense }
+
+/// What background work may run when a guard condition (not on Wi-Fi, not
+/// charging) is unmet. When the condition is met the mode is irrelevant.
+enum BgGuardMode { nothing, checksOnly, checksAndUpdates }
+
 class SettingsProvider with ChangeNotifier {
   SharedPreferences? prefs;
   String? defaultAppDir;
   bool justStarted = true;
   bool isTV = false;
+  Future<void>? _initializeFuture;
 
   T? _get<T>(String key) {
     final value = prefs?.get(key);
@@ -81,9 +95,18 @@ class SettingsProvider with ChangeNotifier {
   static String? _cachedDefaultAppDir;
   static bool? _cachedIsTV;
 
-  Future<void> initializeSettings() async {
+  Future<void> initializeSettings() {
+    return _initializeFuture ??= _initializeSettings();
+  }
+
+  Future<void> _initializeSettings() async {
     prefs = await SharedPreferences.getInstance();
-    prefsInstance ??= prefs;
+    HttpService.setDefaultCertificatePinning(
+      _getBool('enableCertificatePinning') ?? false,
+    );
+    HttpService.setAndroidCertStoreEnabled(
+      useAndroidCertStore && !memoryDclRestricted,
+    );
     _cachedDefaultAppDir ??= (await getAppStorageDir()).path;
     if (_cachedIsTV == null) {
       final info = await DeviceInfoPlugin().androidInfo;
@@ -131,8 +154,6 @@ class SettingsProvider with ChangeNotifier {
     }
   }
 
-  static SharedPreferences? prefsInstance;
-
   bool get useSystemFont {
     return _getBool('useSystemFont') ?? false;
   }
@@ -166,6 +187,19 @@ class SettingsProvider with ChangeNotifier {
         : InstallerMode.system.name;
   }
 
+  String get shizukuInstallerMode {
+    final stored = _getString('shizukuInstallerMode');
+    return stored == 'shizuku' || stored == 'dhizuku' ? stored! : 'auto';
+  }
+
+  set shizukuInstallerMode(String mode) {
+    prefs?.setString(
+      'shizukuInstallerMode',
+      mode == 'shizuku' || mode == 'dhizuku' ? mode : 'auto',
+    );
+    notifyListeners();
+  }
+
   String? get externalInstallerPackage =>
       getSettingString('externalInstallerPackage');
 
@@ -191,7 +225,11 @@ class SettingsProvider with ChangeNotifier {
   }
 
   ThemeSettings get theme {
-    return ThemeSettings.values[_getInt('theme') ?? ThemeSettings.system.index];
+    final stored = _getInt('theme');
+    if (stored != null && stored >= 0 && stored < ThemeSettings.values.length) {
+      return ThemeSettings.values[stored];
+    }
+    return ThemeSettings.system;
   }
 
   set theme(ThemeSettings t) {
@@ -237,7 +275,8 @@ class SettingsProvider with ChangeNotifier {
   }
 
   int get updateInterval {
-    return _getInt('updateInterval') ?? 360;
+    final stored = _getInt('updateInterval') ?? 360;
+    return stored < 0 ? 0 : stored;
   }
 
   set updateInterval(int min) {
@@ -246,7 +285,8 @@ class SettingsProvider with ChangeNotifier {
   }
 
   double get updateIntervalSliderVal {
-    return _getDouble('updateIntervalSliderVal') ?? 6.0;
+    final stored = _getDouble('updateIntervalSliderVal') ?? 6.0;
+    return stored < 0 ? 0.0 : stored;
   }
 
   set updateIntervalSliderVal(double val) {
@@ -263,9 +303,23 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  bool get useRefreshButton {
+    return _getBool('useRefreshButton') ?? false;
+  }
+
+  set useRefreshButton(bool useRefreshButton) {
+    prefs?.setBool('useRefreshButton', useRefreshButton);
+    notifyListeners();
+  }
+
   SortColumnSettings get sortColumn {
-    return SortColumnSettings.values[_getInt('sortColumn') ??
-        SortColumnSettings.nameAuthor.index];
+    final stored = _getInt('sortColumn');
+    if (stored != null &&
+        stored >= 0 &&
+        stored < SortColumnSettings.values.length) {
+      return SortColumnSettings.values[stored];
+    }
+    return SortColumnSettings.nameAuthor;
   }
 
   set sortColumn(SortColumnSettings s) {
@@ -274,8 +328,13 @@ class SettingsProvider with ChangeNotifier {
   }
 
   SortOrderSettings get sortOrder {
-    return SortOrderSettings.values[_getInt('sortOrder') ??
-        SortOrderSettings.ascending.index];
+    final stored = _getInt('sortOrder');
+    if (stored != null &&
+        stored >= 0 &&
+        stored < SortOrderSettings.values.length) {
+      return SortOrderSettings.values[stored];
+    }
+    return SortOrderSettings.ascending;
   }
 
   set sortOrder(SortOrderSettings s) {
@@ -436,12 +495,7 @@ class SettingsProvider with ChangeNotifier {
       try {
         _categoriesCache = Map<String, int>.from(jsonDecode(raw));
       } catch (e) {
-        unawaited(
-          LogsProvider().add(
-            'Corrupted categories data, resetting: $e',
-            level: LogLevel.error,
-          ),
-        );
+        AppLogger.error(e, message: 'Corrupted categories data, resetting');
         _categoriesCache = <String, int>{};
       }
     }
@@ -467,16 +521,48 @@ class SettingsProvider with ChangeNotifier {
           .toList();
       if (changedApps.isNotEmpty) {
         appsProvider.saveApps(changedApps).catchError((e) {
-          unawaited(
-            LogsProvider().add(
-              'Failed to save apps during category update: $e',
-              level: LogLevel.error,
-            ),
+          AppLogger.error(
+            e,
+            message: 'Failed to save apps during category update',
           );
         });
       }
     }
     prefs?.setString('categories', jsonEncode(cats));
+    // Deleted/renamed categories must not leave stale exclusions behind.
+    final excluded = categoriesExcludedFromChecks
+        .where(cats.containsKey)
+        .toSet();
+    prefs?.setString(
+      'categoriesExcludedFromChecks',
+      jsonEncode(excluded.toList()),
+    );
+    notifyListeners();
+  }
+
+  /// Categories whose apps are skipped by automatic update checks (#3375).
+  Set<String> get categoriesExcludedFromChecks {
+    final raw = _getString('categoriesExcludedFromChecks');
+    if (raw == null || raw.isEmpty) return <String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded.map((e) => e.toString()).toSet();
+      }
+    } catch (e) {
+      AppLogger.error(
+        e,
+        message: 'Corrupted category exclusion data, resetting',
+      );
+    }
+    return <String>{};
+  }
+
+  set categoriesExcludedFromChecks(Set<String> categories) {
+    prefs?.setString(
+      'categoriesExcludedFromChecks',
+      jsonEncode(categories.toList()),
+    );
     notifyListeners();
   }
 
@@ -520,6 +606,15 @@ class SettingsProvider with ChangeNotifier {
 
   set showAppDowngradeError(bool show) {
     prefs?.setBool('showAppDowngradeError', show);
+    notifyListeners();
+  }
+
+  bool get hideDowngrades {
+    return _getBool('hideDowngrades') ?? true;
+  }
+
+  set hideDowngrades(bool hide) {
+    prefs?.setBool('hideDowngrades', hide);
     notifyListeners();
   }
 
@@ -571,21 +666,12 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  bool get disablePageTransitions {
-    return _getBool('disablePageTransitions') ?? false;
+  bool get allowAddingAppsWithoutCheck {
+    return _getBool('allowAddingAppsWithoutCheck') ?? false;
   }
 
-  set disablePageTransitions(bool value) {
-    prefs?.setBool('disablePageTransitions', value);
-    notifyListeners();
-  }
-
-  bool get reversePageTransitions {
-    return _getBool('reversePageTransitions') ?? false;
-  }
-
-  set reversePageTransitions(bool value) {
-    prefs?.setBool('reversePageTransitions', value);
+  set allowAddingAppsWithoutCheck(bool value) {
+    prefs?.setBool('allowAddingAppsWithoutCheck', value);
     notifyListeners();
   }
 
@@ -598,23 +684,64 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  bool get bgUpdatesOnWiFiOnly {
-    return _getBool('bgUpdatesOnWiFiOnly') ?? false;
+  bool get enableCertificatePinning {
+    return _getBool('enableCertificatePinning') ?? false;
   }
 
-  set bgUpdatesOnWiFiOnly(bool val) {
-    prefs?.setBool('bgUpdatesOnWiFiOnly', val);
+  set enableCertificatePinning(bool enableCertificatePinning) {
+    prefs?.setBool('enableCertificatePinning', enableCertificatePinning);
+    HttpService.setDefaultCertificatePinning(enableCertificatePinning);
     notifyListeners();
   }
 
-  bool get bgUpdatesWhileChargingOnly {
-    return _getBool('bgUpdatesWhileChargingOnly') ?? false;
+  bool get memoryDclRestricted => DclSupport.isExecmemRestricted;
+
+  bool get useAndroidCertStore {
+    return _getBool('useAndroidCertStore') ?? true;
   }
 
-  set bgUpdatesWhileChargingOnly(bool val) {
-    prefs?.setBool('bgUpdatesWhileChargingOnly', val);
+  set useAndroidCertStore(bool value) {
+    prefs?.setBool('useAndroidCertStore', value);
+    HttpService.setAndroidCertStoreEnabled(value && !memoryDclRestricted);
     notifyListeners();
   }
+
+  bool get dclWarningShown {
+    return _getBool('dclWarningShown') ?? false;
+  }
+
+  set dclWarningShown(bool value) {
+    prefs?.setBool('dclWarningShown', value);
+    notifyListeners();
+  }
+
+  BgGuardMode _bgGuardMode(String key, String legacyKey) {
+    final stored = _getString(key);
+    if (stored != null && BgGuardMode.values.any((m) => m.name == stored)) {
+      return BgGuardMode.values.byName(stored);
+    }
+    final legacy = _getBool(legacyKey);
+    if (legacy != null) {
+      return legacy ? BgGuardMode.checksOnly : BgGuardMode.checksAndUpdates;
+    }
+    return BgGuardMode.checksAndUpdates;
+  }
+
+  void _setBgGuardMode(String key, BgGuardMode mode) {
+    prefs?.setString(key, mode.name);
+    notifyListeners();
+  }
+
+  BgGuardMode get bgGuardOnWiFi =>
+      _bgGuardMode('bgGuardOnWiFi', 'bgUpdatesOnWiFiOnly');
+
+  set bgGuardOnWiFi(BgGuardMode mode) => _setBgGuardMode('bgGuardOnWiFi', mode);
+
+  BgGuardMode get bgGuardWhileCharging =>
+      _bgGuardMode('bgGuardWhileCharging', 'bgUpdatesWhileChargingOnly');
+
+  set bgGuardWhileCharging(BgGuardMode mode) =>
+      _setBgGuardMode('bgGuardWhileCharging', mode);
 
   bool get highlightTouchTargets {
     return _getBool('highlightTouchTargets') ?? false;
@@ -626,7 +753,7 @@ class SettingsProvider with ChangeNotifier {
   }
 
   bool get disableSwipeActions {
-    return _getBool('disableSwipeActions') ?? false;
+    return _getBool('disableSwipeActions') ?? true;
   }
 
   set disableSwipeActions(bool val) {
@@ -645,50 +772,67 @@ class SettingsProvider with ChangeNotifier {
 
   Future<Uri?> getExportDir() async {
     final uriString = _getString('exportDir');
-    if (uriString != null) {
-      Uri? uri = Uri.parse(uriString);
-      if (!(await saf.canRead(uri) ?? false) ||
-          !(await saf.canWrite(uri) ?? false)) {
-        uri = null;
-        await prefs?.remove('exportDir');
-        notifyListeners();
-      }
-      return uri;
-    } else {
+    if (uriString == null) {
       return null;
     }
+    if (uriString == kDownloadsExportDir) {
+      return Uri.parse(uriString);
+    }
+    final uri = Uri.parse(uriString);
+    // The directory may be temporarily unreadable (e.g. a WebDAV mount not
+    // yet available right after a reboot). Keep the stored URI so it can be
+    // retried later.
+    try {
+      if (!(await saf.canRead(uri) ?? false) ||
+          !(await saf.canWrite(uri) ?? false)) {
+        return null;
+      }
+    } catch (e) {
+      // A revoked grant or unavailable provider can throw from the platform
+      // channel; treat it as "not currently available" rather than crashing.
+      AppLogger.error(e, message: 'Failed to check export directory access');
+      return null;
+    }
+    return uri;
   }
 
-  Future<void> pickExportDir({bool remove = false}) async {
+  /// Switches exports to the MediaStore-backed `Downloads/Obtainium/` folder
+  /// for devices without a document-tree picker.
+  Future<void> useDownloadsExportDir() async {
+    await prefs?.setString('exportDir', kDownloadsExportDir);
+    notifyListeners();
+  }
+
+  Future<void> pickExportDir() async {
     final existingSAFPerms = (await saf.persistedUriPermissions()) ?? [];
     final currentOneWayDataSyncDir = await getExportDir();
-    Uri? newOneWayDataSyncDir;
-    if (!remove) {
-      try {
-        newOneWayDataSyncDir = (await saf.openDocumentTree());
-      } catch (e) {
-        unawaited(
-          LogsProvider().add(
-            'Failed to open document tree: $e',
-            level: LogLevel.error,
-          ),
-        );
-        throw ObtainiumError(tr('noFilePickerAvailable'));
-      }
+    final Uri? newOneWayDataSyncDir;
+    try {
+      newOneWayDataSyncDir = await DocumentTreeBridge.instance
+          .pickDocumentTree();
+    } catch (e) {
+      AppLogger.error(e, message: 'Failed to open document tree');
+      throw ObtainiumError(tr('noFilePickerAvailable'));
     }
-    if (currentOneWayDataSyncDir?.path != newOneWayDataSyncDir?.path) {
-      if (newOneWayDataSyncDir == null) {
-        await prefs?.remove('exportDir');
-      } else {
-        unawaited(
-          prefs?.setString('exportDir', newOneWayDataSyncDir.toString()),
-        );
-      }
+    if (newOneWayDataSyncDir == null) {
+      return;
+    }
+    if (currentOneWayDataSyncDir?.path != newOneWayDataSyncDir.path) {
+      unawaited(prefs?.setString('exportDir', newOneWayDataSyncDir.toString()));
       notifyListeners();
     }
     for (var e in existingSAFPerms) {
       if (e.uri != newOneWayDataSyncDir) {
-        await saf.releasePersistableUriPermission(e.uri);
+        try {
+          await saf.releasePersistableUriPermission(e.uri);
+        } catch (err) {
+          // The grant may have already been revoked (e.g. by the OS after an
+          // app update); releasing it is best-effort cleanup only.
+          AppLogger.error(
+            err,
+            message: 'Failed to release stale URI permission',
+          );
+        }
       }
     }
   }
@@ -702,12 +846,152 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  String? get autoExportFileName => getSettingString('autoExportFileName');
+
+  set autoExportFileName(String? val) {
+    final cleaned = val?.replaceAll(RegExp(r'[/\\:*?"<>|]'), '').trim();
+    if (cleaned == null || cleaned.isEmpty) {
+      prefs?.remove('autoExportFileName');
+    } else {
+      prefs?.setString('autoExportFileName', cleaned);
+    }
+    notifyListeners();
+  }
+
+  String? get globalApkFilterRegEx => getSettingString('globalApkFilterRegEx');
+
+  set globalApkFilterRegEx(String? val) {
+    final cleaned = val?.trim();
+    if (cleaned == null || cleaned.isEmpty) {
+      prefs?.remove('globalApkFilterRegEx');
+    } else {
+      prefs?.setString('globalApkFilterRegEx', cleaned);
+    }
+    notifyListeners();
+  }
+
+  String? get globalVersionExtractionRegEx =>
+      getSettingString('globalVersionExtractionRegEx');
+
+  set globalVersionExtractionRegEx(String? val) {
+    final cleaned = val?.trim();
+    if (cleaned == null || cleaned.isEmpty) {
+      prefs?.remove('globalVersionExtractionRegEx');
+    } else {
+      prefs?.setString('globalVersionExtractionRegEx', cleaned);
+    }
+    notifyListeners();
+  }
+
+  String? get globalMatchGroupToUse =>
+      getSettingString('globalMatchGroupToUse');
+
+  set globalMatchGroupToUse(String? val) {
+    final cleaned = val?.trim();
+    if (cleaned == null || cleaned.isEmpty) {
+      prefs?.remove('globalMatchGroupToUse');
+    } else {
+      prefs?.setString('globalMatchGroupToUse', cleaned);
+    }
+    notifyListeners();
+  }
+
   bool get onlyCheckInstalledOrTrackOnlyApps {
     return _getBool('onlyCheckInstalledOrTrackOnlyApps') ?? false;
   }
 
   set onlyCheckInstalledOrTrackOnlyApps(bool val) {
     prefs?.setBool('onlyCheckInstalledOrTrackOnlyApps', val);
+    notifyListeners();
+  }
+
+  bool get checkSystemDisabledApps {
+    return _getBool('checkSystemDisabledApps') ?? true;
+  }
+
+  set checkSystemDisabledApps(bool val) {
+    prefs?.setBool('checkSystemDisabledApps', val);
+    notifyListeners();
+  }
+
+  bool get collapseGroupsOnStartup {
+    return _getBool('collapseGroupsOnStartup') ?? false;
+  }
+
+  set collapseGroupsOnStartup(bool val) {
+    prefs?.setBool('collapseGroupsOnStartup', val);
+    notifyListeners();
+  }
+
+  bool get skipBulkUpdateConfirmation {
+    return _getBool('skipBulkUpdateConfirmation') ?? false;
+  }
+
+  set skipBulkUpdateConfirmation(bool val) {
+    prefs?.setBool('skipBulkUpdateConfirmation', val);
+    notifyListeners();
+  }
+
+  int get minimumUpdateAgeDays {
+    return _getInt('minimumUpdateAgeDays') ?? 0;
+  }
+
+  set minimumUpdateAgeDays(int val) {
+    prefs?.setInt('minimumUpdateAgeDays', val < 0 ? 0 : val);
+    notifyListeners();
+  }
+
+  int get updateHealthStaleReleaseDays {
+    return _getInt('updateHealthStaleReleaseDays') ?? 180;
+  }
+
+  set updateHealthStaleReleaseDays(int val) {
+    prefs?.setInt('updateHealthStaleReleaseDays', val < 0 ? 0 : val);
+    notifyListeners();
+  }
+
+  int get updateHealthStaleVersionDays {
+    return _getInt('updateHealthStaleVersionDays') ?? 180;
+  }
+
+  set updateHealthStaleVersionDays(int val) {
+    prefs?.setInt('updateHealthStaleVersionDays', val < 0 ? 0 : val);
+    notifyListeners();
+  }
+
+  int get updateHealthFailedChecksCount {
+    return _getInt('updateHealthFailedChecksCount') ?? 5;
+  }
+
+  set updateHealthFailedChecksCount(int val) {
+    prefs?.setInt('updateHealthFailedChecksCount', val < 0 ? 0 : val);
+    notifyListeners();
+  }
+
+  bool get updateHealthArchivedEnabled {
+    return _getBool('updateHealthArchivedEnabled') ?? true;
+  }
+
+  set updateHealthArchivedEnabled(bool val) {
+    prefs?.setBool('updateHealthArchivedEnabled', val);
+    notifyListeners();
+  }
+
+  int get updateHealthFilteredReleasesCount {
+    return _getInt('updateHealthFilteredReleasesCount') ?? 5;
+  }
+
+  set updateHealthFilteredReleasesCount(int val) {
+    prefs?.setInt('updateHealthFilteredReleasesCount', val < 0 ? 0 : val);
+    notifyListeners();
+  }
+
+  bool get showUpdateHealthIndicator {
+    return _getBool('showUpdateHealthIndicator') ?? true;
+  }
+
+  set showUpdateHealthIndicator(bool val) {
+    prefs?.setBool('showUpdateHealthIndicator', val);
     notifyListeners();
   }
 
@@ -720,8 +1004,17 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  bool get exportInstalledOnly {
+    return _getBool('exportInstalledOnly') ?? false;
+  }
+
+  set exportInstalledOnly(bool val) {
+    prefs?.setBool('exportInstalledOnly', val);
+    notifyListeners();
+  }
+
   bool get parallelDownloads {
-    return _getBool('parallelDownloads') ?? false;
+    return _getBool('parallelDownloads') ?? true;
   }
 
   set parallelDownloads(bool val) {
@@ -729,9 +1022,27 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  AppListDensity get appListDensity {
+    final stored = _getString('appListDensity');
+    if (stored != null && AppListDensity.values.any((d) => d.name == stored)) {
+      return AppListDensity.values.byName(stored);
+    }
+    return AppListDensity.standard;
+  }
+
+  set appListDensity(AppListDensity val) {
+    prefs?.setString('appListDensity', val.name);
+    notifyListeners();
+  }
+
   List<String> get searchDeselected {
     return prefs?.getStringList('searchDeselected') ??
-        SourceProvider().sources.map((s) => s.name).toList();
+        SourceProvider().sources
+            .where((source) => source.canSearch)
+            .expand(
+              (source) => source.searchProfiles.map((profile) => profile.id),
+            )
+            .toList();
   }
 
   set searchDeselected(List<String> list) {
@@ -739,12 +1050,21 @@ class SettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  bool get showActionBannerForUpdateOnly {
-    return _getBool('showActionBannerForUpdateOnly') ?? false;
+  ActionBannerMode get actionBannerMode {
+    final stored = prefs?.getString('actionBannerMode');
+    if (stored != null &&
+        ActionBannerMode.values.any((m) => m.name == stored)) {
+      return ActionBannerMode.values.byName(stored);
+    }
+    final legacyBool = _getBool('showActionBannerForUpdateOnly');
+    if (legacyBool != null) {
+      return legacyBool ? ActionBannerMode.updatesOnly : ActionBannerMode.all;
+    }
+    return ActionBannerMode.updatesOnly;
   }
 
-  set showActionBannerForUpdateOnly(bool val) {
-    prefs?.setBool('showActionBannerForUpdateOnly', val);
+  set actionBannerMode(ActionBannerMode mode) {
+    prefs?.setString('actionBannerMode', mode.name);
     notifyListeners();
   }
 
@@ -754,6 +1074,18 @@ class SettingsProvider with ChangeNotifier {
 
   set beforeNewInstallsShareToAppVerifier(bool val) {
     prefs?.setBool('beforeNewInstallsShareToAppVerifier', val);
+    notifyListeners();
+  }
+
+  /// Warn (and require confirmation) when a downloaded APK's signing
+  /// certificate differs from the installed app's certificate. User-provided
+  /// expected hashes are enforced regardless of this setting.
+  bool get verifySigningCertHashes {
+    return _getBool('verifySigningCertHashes') ?? true;
+  }
+
+  set verifySigningCertHashes(bool val) {
+    prefs?.setBool('verifySigningCertHashes', val);
     notifyListeners();
   }
 

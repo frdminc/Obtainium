@@ -1,10 +1,9 @@
-import 'dart:async';
 import 'dart:io' show SocketException;
 import 'dart:ui' show Locale;
 
 import 'package:easy_localization/easy_localization.dart';
 import 'package:android_package_installer/android_package_installer.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/source_provider.dart';
 
 class ObtainiumError {
@@ -19,6 +18,11 @@ class ObtainiumError {
   /// even when the error itself was thrown deep inside a source with no app
   /// reference. Not part of the localized [message]; only surfaced via
   /// [toString].
+  ///
+  /// This field is intentionally mutable so that URL context can be attached
+  /// after construction via [withUrlContext] or the `..url =` cascade pattern
+  /// without requiring every error subclass to carry a `copyWithUrl` factory.
+  /// TODO: Make immutable with a proper copy-with-url pattern across all subclasses.
   String? url;
 
   ObtainiumError(
@@ -71,29 +75,19 @@ Never rethrowOrWrapError(
   if (error is ObtainiumError) {
     if (error.unexpected) {
       final resolvedStack = error.stack ?? StackTrace.current;
-      unawaited(
-        LogsProvider().add(
-          'Unexpected ObtainiumError: ${error.toString()}\n$resolvedStack',
-          level: LogLevel.error,
-        ),
+      AppLogger.error(
+        'Unexpected ObtainiumError: ${error.toString()}\n$resolvedStack',
+        message:
+            'Unexpected ObtainiumError: ${error.toString()}\n$resolvedStack',
       );
-      throw ObtainiumError(
-        error.message,
-        code: 'UNEXPECTED',
-        unexpected: true,
-        stack: resolvedStack,
-        data: error.data,
-        url: error.url,
-      );
+      throw error;
     }
     throw error;
   }
   final capturedStack = stack ?? StackTrace.current;
-  unawaited(
-    LogsProvider().add(
-      'Wrapping unexpected error: $error\n$capturedStack',
-      level: LogLevel.error,
-    ),
+  AppLogger.error(
+    'Wrapping unexpected error: $error\n$capturedStack',
+    message: 'Wrapping unexpected error: $error\n$capturedStack',
   );
   throw ObtainiumError(
     sourceName != null ? '$sourceName: $error' : error.toString(),
@@ -101,6 +95,14 @@ Never rethrowOrWrapError(
     unexpected: true,
     stack: capturedStack,
   );
+}
+
+/// A non-2xx HTTP response during a file download, carrying the status code so
+/// callers can decide whether the failure is retryable (e.g. 429/5xx).
+class HTTPStatusError extends ObtainiumError {
+  final int statusCode;
+  HTTPStatusError(this.statusCode, String message)
+    : super(message, code: 'HTTP_ERROR');
 }
 
 class RateLimitError extends ObtainiumError {
@@ -129,6 +131,19 @@ class NoReleasesError extends ObtainiumError {
 
 class NoAPKError extends ObtainiumError {
   NoAPKError() : super.withCode('NO_APK');
+}
+
+/// The latest release is younger than the configured minimum update age and
+/// the source cannot provide an older release (#3303).
+class MinUpdateAgeError extends ObtainiumError {
+  MinUpdateAgeError(DateTime releaseDate, int minAgeDays)
+    : super.withCode(
+        'MIN_UPDATE_AGE',
+        data: {
+          'releaseDate': releaseDate.toIso8601String(),
+          'minAgeDays': minAgeDays,
+        },
+      );
 }
 
 class NoVersionError extends ObtainiumError {
@@ -161,6 +176,23 @@ class InstallError extends ObtainiumError {
       );
 }
 
+/// The downloaded APK's signing certificate does not match the expected hash
+/// (user-provided) or the installed app's certificate.
+class SigningCertMismatchError extends ObtainiumError {
+  SigningCertMismatchError({
+    required bool hardBlock,
+    required Set<String> expected,
+    required Set<String> actual,
+  }) : super.withCode(
+         'SIGNING_CERT_MISMATCH',
+         data: {
+           'hardBlock': hardBlock,
+           'expected': expected.toList(),
+           'actual': actual.toList(),
+         },
+       );
+}
+
 class IDChangedError extends ObtainiumError {
   IDChangedError(String newId)
     : super.withCode('ID_CHANGED', data: {'newId': newId});
@@ -182,7 +214,10 @@ class CheckUpdatesException extends ObtainiumError {
   CheckUpdatesException(this.updates, this.errors)
     : super.withCode('CHECK_UPDATES_FAILED', unexpected: true);
   @override
-  String toString() => errors.toString();
+  String toString() {
+    final base = url != null && url!.isNotEmpty ? '$message ($url)' : message;
+    return '$base\n${errors.toString()}';
+  }
 }
 
 class NotImplementedError extends ObtainiumError {
@@ -203,6 +238,10 @@ class MultiAppMultiError extends ObtainiumError {
     }
     rawErrors[appId] = error;
     final string = error.toString();
+    for (final entry in idsByErrorString.entries) {
+      entry.value.remove(appId);
+    }
+    idsByErrorString.removeWhere((k, v) => v.isEmpty);
     var tempIds = idsByErrorString.remove(string);
     if (tempIds == null) {
       tempIds = [];
@@ -223,6 +262,39 @@ class MultiAppMultiError extends ObtainiumError {
     bool includeIdsWithNames = false,
   }) =>
       '$errString [${list2FriendlyString(appIds.map((id) => appIdNames.containsKey(id) == true ? '${appIdNames[id]}${includeIdsWithNames ? ' ($id)' : ''}' : id).toList())}]';
+
+  String _notificationErrorSummary(int remaining) => remaining <= 0
+      ? ''
+      : '\n\n${remaining == 1 ? tr('andOneMoreError') : plural('andNMoreErrors', remaining)}';
+
+  /// Joins all error groups for a single notification, capping the body below
+  /// Android's notification text limit and summarizing any surplus groups.
+  String notificationErrorString({int maxChars = 900}) {
+    final entries = idsByErrorString.entries.toList();
+    if (entries.isEmpty) return '';
+    final groupTexts = entries
+        .map((entry) => errorsAppsString(entry.key, entry.value))
+        .toList();
+    final full = groupTexts.join('\n\n');
+    if (full.length <= maxChars) return full;
+
+    const summaryReserve = 80;
+    final contentBudget = maxChars - summaryReserve;
+    var included = '';
+    var includedGroups = 0;
+    for (final text in groupTexts) {
+      final candidate = included.isEmpty ? text : '$included\n\n$text';
+      if (candidate.length > contentBudget) break;
+      included = candidate;
+      includedGroups++;
+    }
+    if (includedGroups == 0) {
+      final cutoff = (contentBudget - 1).clamp(0, groupTexts.first.length);
+      included = '${groupTexts.first.substring(0, cutoff).trimRight()}…';
+      return '$included${_notificationErrorSummary(groupTexts.length - 1)}';
+    }
+    return '$included${_notificationErrorSummary(groupTexts.length - includedGroups)}';
+  }
 
   @override
   String toString() => idsByErrorString.entries
@@ -249,11 +321,19 @@ String localizeErrorCode(String code, Map<String, dynamic>? data) {
       args: [data?['sourceName'] ?? ''],
     ),
     'NO_APK' => tr('noAPKFound'),
+    'MIN_UPDATE_AGE' => tr(
+      'releaseTooYoungForMinAge',
+      args: ['${data?['minAgeDays'] ?? ''}'],
+    ),
     'NO_VERSION' => tr('noVersionFound'),
     'UNSUPPORTED_URL' => tr('urlMatchesNoSource'),
     'DOWNGRADE' =>
       '${tr('cantInstallOlderVersion')} (versionCode ${data?['currentVersionCode'] ?? '?'} → ${data?['newVersionCode'] ?? '?'})',
     'INSTALL_FAILED' => data?['message']?.toString() ?? tr('installFailed'),
+    'SIGNING_CERT_MISMATCH' =>
+      data?['hardBlock'] == true
+          ? tr('signingCertMismatchHardBlock')
+          : tr('signingCertMismatchMessage'),
     'ID_CHANGED' => '${tr('appIdMismatch')} - ${data?['newId'] ?? ''}',
     'REPO_RENAMED' => tr('repoRenamed'),
     'NOT_IMPLEMENTED' => tr('functionNotImplemented'),
@@ -271,8 +351,6 @@ bool isEnglish() {
   if (_appCurrentLocale != null) return _appCurrentLocale!.languageCode == 'en';
   return false;
 }
-
-String lowerCaseIfEnglish(String str) => isEnglish() ? str.toLowerCase() : str;
 
 String list2FriendlyString(List<String> list) {
   final isUsingEnglish = isEnglish();

@@ -61,6 +61,9 @@ object FleetProfileApplier {
         "enableBackgroundUpdates" to "enableBackgroundUpdates",
         "bgUpdatesOnWiFiOnly" to "bgUpdatesOnWiFiOnly",
         "bgUpdatesWhileChargingOnly" to "bgUpdatesWhileChargingOnly",
+        "bgGuardOnWiFi" to "bgGuardOnWiFi",
+        "bgGuardWhileCharging" to "bgGuardWhileCharging",
+        "actionBannerMode" to "actionBannerMode",
         "highlightTouchTargets" to "highlightTouchTargets",
         "disableSwipeActions" to "disableSwipeActions",
         "alwaysUsePhoneLayout" to "alwaysUsePhoneLayout",
@@ -201,6 +204,25 @@ object FleetProfileApplier {
                 val value = profile.get(rawKey)
                 val resolvedValue = resolveValue(prefKey, value)
                 putValue(editor, prefKey, resolvedValue)
+                if (prefKey == "bgUpdatesOnWiFiOnly" && resolvedValue is Boolean) {
+                    putValue(
+                        editor,
+                        "bgGuardOnWiFi",
+                        if (resolvedValue) "checksOnly" else "checksAndUpdates",
+                    )
+                } else if (prefKey == "bgUpdatesWhileChargingOnly" && resolvedValue is Boolean) {
+                    putValue(
+                        editor,
+                        "bgGuardWhileCharging",
+                        if (resolvedValue) "checksOnly" else "checksAndUpdates",
+                    )
+                } else if (prefKey == "showActionBannerForUpdateOnly" && resolvedValue is Boolean) {
+                    putValue(
+                        editor,
+                        "actionBannerMode",
+                        if (resolvedValue) "updatesOnly" else "all",
+                    )
+                }
                 applied++
             } catch (e: Exception) {
                 skipped++

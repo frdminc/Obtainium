@@ -26,15 +26,15 @@ class HeadlessResult {
   }) : timestamp = timestamp ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
-        'action': action,
-        'success': success,
-        'message': message,
-        if (count != null) 'count': count,
-        if (updatedCount != null) 'updatedCount': updatedCount,
-        if (failedCount != null) 'failedCount': failedCount,
-        if (skippedCount != null) 'skippedCount': skippedCount,
-        'timestamp': timestamp.toIso8601String(),
-      };
+    'action': action,
+    'success': success,
+    'message': message,
+    if (count != null) 'count': count,
+    if (updatedCount != null) 'updatedCount': updatedCount,
+    if (failedCount != null) 'failedCount': failedCount,
+    if (skippedCount != null) 'skippedCount': skippedCount,
+    'timestamp': timestamp.toIso8601String(),
+  };
 
   static Future<void> write({
     required String action,

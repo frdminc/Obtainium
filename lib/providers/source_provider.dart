@@ -1,22 +1,22 @@
-// Defines App sources and provides functions used to interact with them.
+// ========================================================================
+// SourceProvider — resolves URLs to AppSource instances and builds Apps.
 //
-// AppSource is an abstract class with a concrete implementation for each source.
-// Legacy JSON migration logic lives at the bottom of this file.
+// App sources, models, and services live in their own libraries. This file
+// re-exports them so existing `import source_provider.dart` call sites keep
+// resolving the same names.
+// ========================================================================
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:device_info_plus/device_info_plus.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:http/http.dart' as http;
-import 'package:obtainium/app_sources/apkcombo.dart';
+
+import 'package:obtainium/app_sources/apk4free.dart';
 import 'package:obtainium/app_sources/apkmirror.dart';
 import 'package:obtainium/app_sources/apkpure.dart';
+import 'package:obtainium/app_sources/app_source.dart';
 import 'package:obtainium/app_sources/aptoide.dart';
-import 'package:obtainium/app_sources/apk4free.dart';
 import 'package:obtainium/app_sources/codeberg.dart';
 import 'package:obtainium/app_sources/coolapk.dart';
 import 'package:obtainium/app_sources/direct_apk_link.dart';
@@ -24,16 +24,18 @@ import 'package:obtainium/app_sources/farsroid.dart';
 import 'package:obtainium/app_sources/fdroid.dart';
 import 'package:obtainium/app_sources/fdroidrepo.dart';
 import 'package:obtainium/app_sources/github.dart';
+import 'package:obtainium/app_sources/githubstars.dart';
 import 'package:obtainium/app_sources/gitlab.dart';
+import 'package:obtainium/app_sources/html.dart';
 import 'package:obtainium/app_sources/huaweiappgallery.dart';
 import 'package:obtainium/app_sources/itchio.dart';
 import 'package:obtainium/app_sources/izzyondroid.dart';
-import 'package:obtainium/app_sources/html.dart';
 import 'package:obtainium/app_sources/jenkins.dart';
 import 'package:obtainium/app_sources/liteapks.dart';
 import 'package:obtainium/app_sources/neutroncode.dart';
 import 'package:obtainium/app_sources/rockmods.dart';
 import 'package:obtainium/app_sources/rustore.dart';
+import 'package:obtainium/app_sources/samsunggalaxystore.dart';
 import 'package:obtainium/app_sources/sourceforge.dart';
 import 'package:obtainium/app_sources/sourcehut.dart';
 import 'package:obtainium/app_sources/telegramapp.dart';
@@ -42,913 +44,86 @@ import 'package:obtainium/app_sources/uptodown.dart';
 import 'package:obtainium/app_sources/vivoappstore.dart';
 import 'package:obtainium/components/generated_form_model.dart';
 import 'package:obtainium/custom_errors.dart';
-import 'package:obtainium/app_sources/githubstars.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/models/app.dart';
+import 'package:obtainium/models/typed_settings.dart';
 import 'package:obtainium/providers/settings_provider.dart';
-
-class AppNames {
-  String author;
-  String name;
-
-  AppNames(this.author, this.name);
-}
-
-class APKDetails {
-  String version;
-  List<MapEntry<String, String>> apkUrls;
-  final AppNames names;
-  final DateTime? releaseDate;
-  String? changeLog;
-  final List<MapEntry<String, String>> allAssetUrls;
-
-  APKDetails(
-    this.version,
-    this.apkUrls,
-    this.names, {
-    this.releaseDate,
-    this.changeLog,
-    this.allAssetUrls = const [],
-  });
-}
-
-/// Converts a list of [MapEntry] pairs into a 2D list of strings for JSON encoding.
-List<List<String>> stringMapListTo2DList(
-  List<MapEntry<String, String>> mapList,
-) => mapList.map((e) => [e.key, e.value]).toList();
-
-/// Converts a 2D list (decoded from JSON) back into a list of [MapEntry] pairs.
-List<MapEntry<String, String>> assumed2DlistToStringMapList(
-  List<dynamic> arr,
-) => arr.map((e) => MapEntry(e[0] as String, e[1] as String)).toList();
-
-/// Delegates to [HttpService.ensureAbsoluteUrl].
-String ensureAbsoluteUrl(String ambiguousUrl, Uri referenceAbsoluteUrl) =>
-    HttpService().ensureAbsoluteUrl(ambiguousUrl, referenceAbsoluteUrl);
-
-class App {
-  final String id;
-  final String url;
-  final String author;
-  final String name;
-  final String? installedVersion;
-  final String latestVersion;
-  final List<MapEntry<String, String>> apkUrls;
-  final List<MapEntry<String, String>> otherAssetUrls;
-  final int preferredApkIndex;
-  final Map<String, dynamic> additionalSettings;
-  final DateTime? lastUpdateCheck;
-  final bool pinned;
-  final List<String> categories;
-  final DateTime? releaseDate;
-  final String? changeLog;
-  final String? overrideSource;
-  final bool allowIdChange;
-  final String? pendingRepoRenameUrl;
-
-  const App({
-    required this.id,
-    required this.url,
-    required this.author,
-    required this.name,
-    this.installedVersion,
-    required this.latestVersion,
-    this.apkUrls = const [],
-    this.otherAssetUrls = const [],
-    required this.preferredApkIndex,
-    required this.additionalSettings,
-    this.lastUpdateCheck,
-    this.pinned = false,
-    this.categories = const [],
-    this.releaseDate,
-    this.changeLog,
-    this.overrideSource,
-    this.allowIdChange = false,
-    this.pendingRepoRenameUrl,
-  });
-
-  @override
-  String toString() {
-    return 'ID: $id URL: $url INSTALLED: $installedVersion LATEST: $latestVersion APK: $apkUrls PREFERREDAPK: $preferredApkIndex ADDITIONALSETTINGS: ${additionalSettings.toString()} LASTCHECK: ${lastUpdateCheck.toString()} PINNED $pinned';
-  }
-
-  bool get hasPendingRepoRename =>
-      pendingRepoRenameUrl != null && pendingRepoRenameUrl!.isNotEmpty;
-
-  String? get overrideName {
-    final n = settings.getStringOrNull('appName');
-    return n != null && n.trim().isNotEmpty ? n : null;
-  }
-
-  String get finalName {
-    return overrideName ?? name;
-  }
-
-  String? get overrideAuthor {
-    final a = settings.getStringOrNull('appAuthor');
-    return a != null && a.trim().isNotEmpty ? a : null;
-  }
-
-  String get finalAuthor {
-    return overrideAuthor ?? author;
-  }
-
-  /// Type-safe accessor for [additionalSettings].
-  TypedSettings get settings => TypedSettings(additionalSettings);
-
-  App copyWith({
-    String? id,
-    String? url,
-    String? author,
-    String? name,
-    Object? installedVersion = _sentinel,
-    String? latestVersion,
-    List<MapEntry<String, String>>? apkUrls,
-    List<MapEntry<String, String>>? otherAssetUrls,
-    int? preferredApkIndex,
-    Map<String, dynamic>? additionalSettings,
-    Object? lastUpdateCheck = _sentinel,
-    bool? pinned,
-    List<String>? categories,
-    Object? releaseDate = _sentinel,
-    Object? changeLog = _sentinel,
-    Object? overrideSource = _sentinel,
-    bool? allowIdChange,
-    Object? pendingRepoRenameUrl = _sentinel,
-  }) {
-    return App(
-      id: id ?? this.id,
-      url: url ?? this.url,
-      author: author ?? this.author,
-      name: name ?? this.name,
-      installedVersion: installedVersion == _sentinel
-          ? this.installedVersion
-          : installedVersion as String?,
-      latestVersion: latestVersion ?? this.latestVersion,
-      apkUrls: apkUrls ?? List<MapEntry<String, String>>.from(this.apkUrls),
-      otherAssetUrls:
-          otherAssetUrls ??
-          List<MapEntry<String, String>>.from(this.otherAssetUrls),
-      preferredApkIndex: preferredApkIndex ?? this.preferredApkIndex,
-      additionalSettings:
-          additionalSettings ??
-          Map<String, dynamic>.from(this.additionalSettings),
-      lastUpdateCheck: lastUpdateCheck == _sentinel
-          ? this.lastUpdateCheck
-          : lastUpdateCheck as DateTime?,
-      pinned: pinned ?? this.pinned,
-      categories: categories ?? List<String>.from(this.categories),
-      releaseDate: releaseDate == _sentinel
-          ? this.releaseDate
-          : releaseDate as DateTime?,
-      changeLog: changeLog == _sentinel ? this.changeLog : changeLog as String?,
-      overrideSource: overrideSource == _sentinel
-          ? this.overrideSource
-          : overrideSource as String?,
-      allowIdChange: allowIdChange ?? this.allowIdChange,
-      pendingRepoRenameUrl: pendingRepoRenameUrl == _sentinel
-          ? this.pendingRepoRenameUrl
-          : pendingRepoRenameUrl as String?,
-    );
-  }
-
-  factory App.fromJson(Map<String, dynamic> json) {
-    final Map<String, dynamic> originalJson = Map.from(json);
-    try {
-      json = appJSONCompatibilityModifiers(Map.from(json));
-    } catch (e) {
-      // Fall back to the unmigrated JSON so the app still loads rather than
-      // being lost (e.g. when its saved URL no longer matches any source).
-      json = originalJson;
-      unawaited(
-        LogsProvider().add(
-          'Error running JSON compat modifiers (using original JSON): ${e.toString()}',
-          level: LogLevel.warning,
-        ),
-      );
-    }
-    try {
-      return App(
-        id: json['id'] as String,
-        url: json['url'] as String,
-        author: json['author'] as String,
-        name: json['name'] as String,
-        installedVersion: json['installedVersion'] == null
-            ? null
-            : json['installedVersion'] as String,
-        latestVersion: (json['latestVersion'] ?? tr('unknown')) as String,
-        apkUrls: assumed2DlistToStringMapList(
-          jsonDecode((json['apkUrls'] ?? '[["placeholder", "placeholder"]]')),
-        ),
-        preferredApkIndex: (json['preferredApkIndex'] ?? -1) as int,
-        additionalSettings:
-            jsonDecode(json['additionalSettings']) as Map<String, dynamic>,
-        lastUpdateCheck: json['lastUpdateCheck'] == null
-            ? null
-            : DateTime.fromMicrosecondsSinceEpoch(json['lastUpdateCheck']),
-        pinned: json['pinned'] ?? false,
-        categories: json['categories'] != null
-            ? (json['categories'] as List<dynamic>)
-                  .map((e) => e.toString())
-                  .toList()
-            : json['category'] != null
-            ? [json['category'] as String]
-            : [],
-        releaseDate: json['releaseDate'] == null
-            ? null
-            : DateTime.fromMicrosecondsSinceEpoch(json['releaseDate']),
-        changeLog: json['changeLog'] == null
-            ? null
-            : json['changeLog'] as String,
-        overrideSource: json['overrideSource'],
-        allowIdChange: json['allowIdChange'] ?? false,
-        otherAssetUrls: assumed2DlistToStringMapList(
-          jsonDecode((json['otherAssetUrls'] ?? '[]')),
-        ),
-        pendingRepoRenameUrl: json['pendingRepoRenameUrl'] as String?,
-      );
-    } on TypeError catch (e) {
-      unawaited(
-        LogsProvider().add(
-          'Type mismatch in App.fromJson: ${e.toString()}',
-          level: LogLevel.error,
-        ),
-      );
-      rethrow;
-    }
-  }
-
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'url': url,
-    'author': author,
-    'name': name,
-    'installedVersion': installedVersion,
-    'latestVersion': latestVersion,
-    'apkUrls': jsonEncode(stringMapListTo2DList(apkUrls)),
-    'otherAssetUrls': jsonEncode(stringMapListTo2DList(otherAssetUrls)),
-    'preferredApkIndex': preferredApkIndex,
-    'additionalSettings': jsonEncode(additionalSettings),
-    'lastUpdateCheck': lastUpdateCheck?.microsecondsSinceEpoch,
-    'pinned': pinned,
-    'categories': categories,
-    'releaseDate': releaseDate?.microsecondsSinceEpoch,
-    'changeLog': changeLog,
-    'overrideSource': overrideSource,
-    'allowIdChange': allowIdChange,
-    'pendingRepoRenameUrl': pendingRepoRenameUrl,
-  };
-}
-
-/// Sentinel value used by [App.copyWith] to distinguish "not provided" from
-/// an explicitly supplied `null` for nullable fields. Since [Object] uses
-/// identity-based equality, a `const` sentinel guarantees it never collides
-/// with any real value the caller could pass.
-const _sentinel = Object();
-
-/// Ensures the URL is well-formed and starts with HTTPS.
-String preStandardizeUrl(String url) {
-  final firstDotIndex = url.indexOf('.');
-  if (!(firstDotIndex >= 0 && firstDotIndex != url.length - 1) &&
-      !url.contains('[')) {
-    throw UnsupportedURLError();
-  }
-  if (!url.toLowerCase().startsWith('http://') &&
-      !url.toLowerCase().startsWith('https://')) {
-    url = 'https://$url';
-  }
-  final uri = Uri.tryParse(url);
-  final trailingSlash =
-      ((uri?.path.endsWith('/') ?? false) ||
-          ((uri?.path.isEmpty ?? false) && url.endsWith('/'))) &&
-      (uri?.queryParameters.isEmpty ?? false);
-
-  // Only normalize duplicate slashes in the scheme/host/path portion; leave the
-  // query string and fragment untouched so any slashes they contain (e.g. a URL
-  // passed as a query parameter) aren't mangled.
-  var splitIndex = url.length;
-  final queryStart = url.indexOf('?');
-  if (queryStart >= 0 && queryStart < splitIndex) {
-    splitIndex = queryStart;
-  }
-  final fragmentStart = url.indexOf('#');
-  if (fragmentStart >= 0 && fragmentStart < splitIndex) {
-    splitIndex = fragmentStart;
-  }
-  var mainPart = url.substring(0, splitIndex);
-  final rest = url.substring(splitIndex);
-  mainPart = mainPart
-      .split('/')
-      .where((e) => e.isNotEmpty)
-      .join('/')
-      .replaceFirst(':/', '://');
-  url = mainPart + (trailingSlash ? '/' : '') + rest;
-  return url;
-}
-
-/// Delegates to [ApkFilterService.getApkUrlsFromUrls].
-List<MapEntry<String, String>> getApkUrlsFromUrls(List<String> urls) =>
-    ApkFilterService().getApkUrlsFromUrls(urls);
-
-/// Delegates to [ApkFilterService.filterApksByArch].
-Future<List<MapEntry<String, String>>> filterApksByArch(
-  List<MapEntry<String, String>> apkUrls,
-) async {
-  final abis = (await DeviceInfoPlugin().androidInfo).supportedAbis;
-  return ApkFilterService().filterApksByArch(apkUrls, abis);
-}
-
-/// Builds a regex alternation pattern from a list of hostname strings, escaping dots.
-String getSourceRegex(List<String> hosts) {
-  return '(${hosts.join('|').replaceAll('.', '\\.')})';
-}
-
-/// Delegates to [HttpService.createHttpClient].
-HttpClient createHttpClient(bool insecure) =>
-    HttpService().createHttpClient(insecure);
-
-/// Delegates to [HttpService.sourceRequestStreamResponse].
-Future<MapEntry<Uri, MapEntry<HttpClient, HttpClientResponse>>>
-sourceRequestStreamResponse(
-  String method,
-  String url,
-  Map<String, String>? requestHeaders,
-  Map<String, dynamic> additionalSettings, {
-  bool followRedirects = true,
-  Object? postBody,
-}) => HttpService().sourceRequestStreamResponse(
-  method,
-  url,
-  requestHeaders,
-  additionalSettings,
-  followRedirects: followRedirects,
-  postBody: postBody,
-);
-
-/// Delegates to [HttpService.httpClientResponseStreamToFinalResponse].
-Future<http.Response> httpClientResponseStreamToFinalResponse(
-  HttpClient httpClient,
-  String method,
-  String url,
-  HttpClientResponse response,
-) => HttpService().httpClientResponseStreamToFinalResponse(
-  httpClient,
-  method,
-  url,
-  response,
-);
-
-abstract class AppSource {
-  List<String> hosts = [];
-  bool hostChanged = false;
-  bool hostIdenticalDespiteAnyChange = false;
-  late String name;
-  bool enforceTrackOnly = false;
-  bool changeLogIfAnyIsMarkDown = true;
-  bool changeLogPageIsStandardUrl = false;
-  bool appIdInferIsOptional = false;
-  bool inferAppIdFromUrlPath = false;
-  bool allowSubDomains = false;
-  bool naiveStandardVersionDetection = false;
-  bool allowOverride = true;
-  bool neverAutoSelect = false;
-  bool showReleaseDateAsVersionToggle = false;
-  bool versionDetectionDisallowed = false;
-  bool suppressStandardVersionExtraction = false;
-  List<String> excludeCommonSettingKeys = [];
-  bool urlsAlwaysHaveExtension = false;
-  bool allowIncludeZips = false;
-  bool allowIncludeTarballs = false;
-  String get sourceIdentifier => runtimeType.toString();
-
-  Future<Map<String, String>?> getRequestHeaders(
-    Map<String, dynamic> additionalSettings,
-    String url, {
-    bool forAPKDownload = false,
-  }) async {
-    return null;
-  }
-
-  AppSource() {
-    name = runtimeType.toString();
-  }
-
-  String standardizeUrl(String url) {
-    url = preStandardizeUrl(url);
-    if (!hostChanged) {
-      url = sourceSpecificStandardizeURL(url);
-    }
-    return url;
-  }
-
-  App postProcessApp(App app) {
-    return app;
-  }
-
-  Future<Map<String, dynamic>> buildMergedSettings(
-    Map<String, dynamic> additionalSettings,
-    SettingsProvider settingsProvider,
-  ) async {
-    return {
-      ...additionalSettings,
-      ...(await getSourceConfigValues(additionalSettings, settingsProvider)),
-    };
-  }
-
-  Future<http.Response> sourceRequest(
-    String url,
-    Map<String, dynamic> additionalSettings, {
-    bool followRedirects = true,
-    Object? postBody,
-  }) async {
-    final sp = SettingsProvider();
-    await sp.initializeSettings();
-    final additionalSettingsPlusSourceConfig = await buildMergedSettings(
-      additionalSettings,
-      sp,
-    );
-    url = await generalReqPrefetchModifier(
-      url,
-      additionalSettingsPlusSourceConfig,
-    );
-    final method = postBody == null ? 'GET' : 'POST';
-    final requestHeaders = await getRequestHeaders(
-      additionalSettingsPlusSourceConfig,
-      url,
-    );
-    final streamedResponseUrlWithResponseAndClient =
-        await sourceRequestStreamResponse(
-          method,
-          url,
-          requestHeaders,
-          additionalSettingsPlusSourceConfig,
-          followRedirects: followRedirects,
-          postBody: postBody,
-        );
-    return await httpClientResponseStreamToFinalResponse(
-      streamedResponseUrlWithResponseAndClient.value.key,
-      method,
-      streamedResponseUrlWithResponseAndClient.key.toString(),
-      streamedResponseUrlWithResponseAndClient.value.value,
-    );
-  }
-
-  void runOnAddAppInputChange(String inputUrl) {}
-
-  /// Delegates to [ApkFilterService.apkContainerExtensions].
-  static List<String> get apkContainerExtensions =>
-      ApkFilterService.apkContainerExtensions;
-
-  /// Delegates to [ApkFilterService.archiveExtensions].
-  static List<String> get archiveExtensions =>
-      ApkFilterService.archiveExtensions;
-
-  /// Delegates to [ApkFilterService.tarballExtensions].
-  static List<String> get tarballExtensions =>
-      ApkFilterService.tarballExtensions;
-
-  /// Delegates to [ApkFilterService.isApkOrContainerFile].
-  static bool isApkOrContainerFile(
-    String name, {
-    bool includeArchives = false,
-    bool includeTarballs = false,
-  }) => ApkFilterService.isApkOrContainerFile(
-    name,
-    includeArchives: includeArchives,
-    includeTarballs: includeTarballs,
-  );
-
-  /// A convenience for the common standardize-by-regex pattern: build a regex
-  /// from the source's [hosts] plus the given subdomain prefix and path, match
-  /// against [url], and return the match or throw [InvalidURLError].  Many
-  /// sources (16+) repeat this block verbatim; subclasses can call this
-  /// helper instead.
-  String standardizeUrlWithRegex(
-    String url, {
-    required String subdomainPrefix,
-    required String pathPattern,
-  }) {
-    final re = RegExp(
-      '^https?://$subdomainPrefix${getSourceRegex(hosts)}$pathPattern',
-      caseSensitive: false,
-    );
-    final match = re.firstMatch(url);
-    if (match == null) throw InvalidURLError(name)..url = url;
-    return match.group(0)!;
-  }
-
-  String sourceSpecificStandardizeURL(String url, {bool forSelection = false}) {
-    throw NotImplementedError();
-  }
-
-  Future<APKDetails> getLatestAPKDetails(
-    String standardUrl,
-    Map<String, dynamic> additionalSettings,
-  ) {
-    throw NotImplementedError();
-  }
-
-  /// Per-source additional form items (e.g. GitHub's sort method, HTML's version regex).
-  List<List<GeneratedFormItem>>
-  get additionalSourceAppSpecificSettingFormItems => [];
-
-  static List<GeneratedFormItem> get fallbackToOlderReleasesFormItem => [
-    GeneratedFormSwitch(
-      'fallbackToOlderReleases',
-      label: tr('fallbackToOlderReleases'),
-      value: true,
-    ),
-  ];
-
-  /// Some additional data may be needed for Apps regardless of Source
-  List<List<GeneratedFormItem>> get _commonAppSettingFormItems => [
-    [GeneratedFormSwitch('trackOnly', label: tr('trackOnly'))],
-    [
-      GeneratedFormTextField(
-        'versionExtractionRegEx',
-        label: tr('trimVersionString'),
-        required: false,
-        additionalValidators: [(value) => regExValidator(value)],
-      ),
-    ],
-    [
-      GeneratedFormTextField(
-        'matchGroupToUse',
-        label: tr('matchGroupToUseForX', args: [tr('trimVersionString')]),
-        required: false,
-        hint: '\$0',
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'versionDetection',
-        label: tr('versionDetectionExplanation'),
-        value: true,
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'useVersionCodeAsOSVersion',
-        label: tr('useVersionCodeAsOSVersion'),
-        value: false,
-      ),
-    ],
-    [
-      GeneratedFormTextField(
-        'apkFilterRegEx',
-        label: tr('filterAPKsByRegEx'),
-        required: false,
-        additionalValidators: [
-          (value) {
-            return regExValidator(value);
-          },
-        ],
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'invertAPKFilter',
-        label: '${tr('invertRegEx')} (${tr('filterAPKsByRegEx')})',
-        value: false,
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'autoApkFilterByArch',
-        label: tr('autoApkFilterByArch'),
-        value: true,
-      ),
-    ],
-    [GeneratedFormTextField('appName', label: tr('appName'), required: false)],
-    [GeneratedFormTextField('appAuthor', label: tr('author'), required: false)],
-    [
-      GeneratedFormSwitch(
-        'shizukuPretendToBeGooglePlay',
-        label: tr('shizukuPretendToBeGooglePlay'),
-        value: false,
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'allowInsecure',
-        label: tr('allowInsecure'),
-        value: false,
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'exemptFromBackgroundUpdates',
-        label: tr('exemptFromBackgroundUpdates'),
-      ),
-    ],
-    [
-      GeneratedFormSwitch(
-        'skipUpdateNotifications',
-        label: tr('skipUpdateNotifications'),
-      ),
-    ],
-    [GeneratedFormTextField('about', label: tr('about'), required: false)],
-    [
-      GeneratedFormSwitch(
-        'refreshBeforeDownload',
-        label: tr('refreshBeforeDownload'),
-      ),
-    ],
-  ];
-
-  /// Combines per-source form items with the common app-setting form items,
-  /// interspersing conditional items (zip/tarball options, version toggles) and
-  /// filtering out excluded keys. Cloned so that callers cannot mutate the
-  /// shared source-owned form items. Rebuilt on every access so that labels
-  /// pick up the current locale via tr().
-  List<List<GeneratedFormItem>> get combinedAppSpecificSettingFormItems {
-    var agnosticItems = cloneFormItems(_commonAppSettingFormItems);
-
-    final versionDetectionIdx = agnosticItems.indexWhere(
-      (row) => row.any((item) => item.key == 'versionDetection'),
-    );
-    if (showReleaseDateAsVersionToggle &&
-        versionDetectionIdx >= 0 &&
-        !agnosticItems.any(
-          (row) => row.any((item) => item.key == 'releaseDateAsVersion'),
-        )) {
-      agnosticItems.insert(versionDetectionIdx + 1, [
-        GeneratedFormSwitch(
-          'releaseDateAsVersion',
-          label: '${tr('releaseDateAsVersion')} (${tr('pseudoVersion')})',
-          value: false,
-        ),
-      ]);
-    }
-
-    agnosticItems = agnosticItems
-        .map(
-          (e) => e
-              .where((ee) => !excludeCommonSettingKeys.contains(ee.key))
-              .toList(),
-        )
-        .where((e) => e.isNotEmpty)
-        .toList();
-
-    final moreConditionalItems = <List<GeneratedFormItem>>[];
-    if (allowIncludeZips) {
-      moreConditionalItems.addAll([
-        [
-          GeneratedFormSwitch(
-            'includeZips',
-            label: tr('includeZips'),
-            value: false,
-          ),
-        ],
-        [
-          GeneratedFormTextField(
-            'zippedApkFilterRegEx',
-            label: tr('zippedApkFilterRegEx'),
-            required: false,
-            additionalValidators: [
-              (value) {
-                return regExValidator(value);
-              },
-            ],
-          ),
-        ],
-      ]);
-    }
-
-    if (allowIncludeTarballs) {
-      moreConditionalItems.addAll([
-        [
-          GeneratedFormSwitch(
-            'includeTarballs',
-            label: tr('includeTarballs'),
-            value: false,
-          ),
-        ],
-        [
-          GeneratedFormTextField(
-            'tarballedApkFilterRegEx',
-            label: tr('tarballedApkFilterRegEx'),
-            required: false,
-            additionalValidators: [
-              (value) {
-                return regExValidator(value);
-              },
-            ],
-          ),
-        ],
-      ]);
-    }
-
-    if (versionDetectionDisallowed) {
-      for (var item in agnosticItems.expand((row) => row)) {
-        if (item.key == 'versionDetection' ||
-            item.key == 'useVersionCodeAsOSVersion') {
-          (item as GeneratedFormSwitch).disabled = true;
-          item.value = false;
-        }
-      }
-    }
-
-    return [
-      // Clone so callers (e.g. the add-app form pre-filling default values)
-      // can't mutate the source-owned items. Sources are now cached/shared, so
-      // an in-place edit here would otherwise leak across apps.
-      ...cloneFormItems(additionalSourceAppSpecificSettingFormItems),
-      ...agnosticItems,
-      ...moreConditionalItems,
-    ];
-  }
-
-  bool get hasAppSpecificSettings =>
-      combinedAppSpecificSettingFormItems.isNotEmpty;
-
-  /// Flattened, read-only view of [combinedAppSpecificSettingFormItems],
-  /// used by callers that only need to enumerate keys without cloning.
-  List<GeneratedFormItem> get flatCombinedFormItemsReadOnly =>
-      combinedAppSpecificSettingFormItems.expand((row) => row).toList();
-
-  /// Source-level additional settings (not specific to Apps) backed by [SettingsProvider].
-  /// If the source has been overridden, per-app additional settings take precedence.
-  List<GeneratedFormItem> get sourceConfigSettingFormItems => [];
-  Future<Map<String, String>> getSourceConfigValues(
-    Map<String, dynamic> additionalSettings,
-    SettingsProvider settingsProvider,
-  ) async {
-    final Map<String, String> results = {};
-    for (var e in sourceConfigSettingFormItems) {
-      var val = hostChanged && !hostIdenticalDespiteAnyChange
-          ? additionalSettings[e.key]
-          : additionalSettings[e.key] ??
-                (e is GeneratedFormSwitch
-                    ? settingsProvider.getSettingBool(e.key).toString()
-                    : settingsProvider.getSettingString(e.key));
-      if (val != null) {
-        if (e is GeneratedFormSwitch) {
-          val = val.toString();
-        }
-        results[e.key] = val;
-      }
-    }
-    return results;
-  }
-
-  String? changeLogPageFromStandardUrl(String standardUrl) {
-    return changeLogPageIsStandardUrl ? standardUrl : null;
-  }
-
-  Future<String?> getSourceNote() async {
-    return null;
-  }
-
-  Future<String> assetUrlPrefetchModifier(
-    String assetUrl,
-    String standardUrl,
-    Map<String, dynamic> additionalSettings,
-  ) async {
-    return assetUrl;
-  }
-
-  Future<String> generalReqPrefetchModifier(
-    String reqUrl,
-    Map<String, dynamic> additionalSettings,
-  ) async {
-    return reqUrl;
-  }
-
-  bool canSearch = false;
-  bool includeAdditionalOptsInMainSearch = false;
-  List<GeneratedFormItem> get searchQuerySettingFormItems => [];
-  Future<Map<String, List<String>>> search(
-    String query, {
-    Map<String, dynamic> querySettings = const {},
-  }) {
-    throw NotImplementedError();
-  }
-
-  static String stripLastPathSegment(String url) {
-    final uri = Uri.parse(url);
-    return uri
-        .replace(
-          pathSegments: uri.pathSegments.sublist(
-            0,
-            uri.pathSegments.length - 1,
-          ),
-        )
-        .toString();
-  }
-
-  static Future<String?> tryInferAppIdFromLastPathSegment(
-    String standardUrl, {
-    Map<String, dynamic> additionalSettings = const {},
-  }) async {
-    return Uri.parse(
-      standardUrl,
-    ).pathSegments.where((s) => s.isNotEmpty).lastOrNull;
-  }
-
-  Future<String?> tryInferringAppId(
-    String standardUrl, {
-    Map<String, dynamic> additionalSettings = const {},
-  }) async {
-    if (inferAppIdFromUrlPath) {
-      return tryInferAppIdFromLastPathSegment(standardUrl);
-    }
-    return null;
-  }
-}
-
-/// Delegates to [HttpService.getHttpError].
-ObtainiumError getObtainiumHttpError(http.Response res) =>
-    HttpService().getHttpError(res);
-
-abstract class MassAppUrlSource {
-  String get name;
-  List<String> get requiredArgs;
-  Future<Map<String, List<String>>> getUrlsWithDescriptions(List<String> args);
-}
-
-/// Delegates to [VersionService.regExValidator].
-String? regExValidator(String? value) => VersionService().regExValidator(value);
-
-/// Returns true if the app's ID is a temporary placeholder rather than a real
-/// package name. Matches [generateTempID]'s sha256-hex prefix and legacy numeric
-/// IDs; real package names contain a dot and never match.
-bool isTempId(App app) {
-  return RegExp(r'^[0-9]+$').hasMatch(app.id) ||
-      RegExp(r'^[0-9a-f]{12}$').hasMatch(app.id);
-}
-
-/// Delegates to [VersionService.replaceMatchGroupsInString].
-String? replaceMatchGroupsInString(
-  RegExpMatch match,
-  String matchGroupString,
-) => VersionService().replaceMatchGroupsInString(match, matchGroupString);
-
-/// Delegates to [VersionService.extractVersion].
-String? extractVersion(
-  String? versionExtractionRegEx,
-  String? matchGroupString,
-  String stringToCheck,
-) => VersionService().extractVersion(
-  versionExtractionRegEx,
-  matchGroupString,
-  stringToCheck,
-);
-
-/// Delegates to [ApkFilterService.filterApks].
-List<MapEntry<String, String>> filterApks(
-  List<MapEntry<String, String>> apkUrls,
-  String? apkFilterRegEx,
-  bool? invert,
-) => ApkFilterService().filterApks(apkUrls, apkFilterRegEx, invert);
-
-/// Returns true when the app uses pseudo-versioning (track-only or disabled version detection).
-bool isVersionPseudo(App app) =>
-    app.settings.getBool('trackOnly') ||
-    (app.installedVersion != null && !app.settings.getBool('versionDetection'));
+import 'package:obtainium/services/apk_filter_service.dart';
+import 'package:obtainium/services/version_service.dart';
+import 'package:obtainium/utils/min_update_age.dart';
+import 'package:obtainium/utils/url_utils.dart';
+
+export 'package:obtainium/app_sources/app_source.dart';
+export 'package:obtainium/models/app.dart';
+export 'package:obtainium/models/typed_settings.dart';
+export 'package:obtainium/services/apk_filter_service.dart';
+export 'package:obtainium/services/http_service.dart';
+export 'package:obtainium/services/version_service.dart';
+export 'package:obtainium/utils/string_utils.dart'
+    show getSourceRegex, passesRegExFilter;
+export 'package:obtainium/utils/url_utils.dart' show preStandardizeUrl;
+
+const int kDefaultFetchConcurrency = 4;
+
+// ========================================================================
+// SourceProvider — singleton that manages available AppSource instances,
+// URL-to-source resolution, and app construction from URLs.
+// ========================================================================
 
 class SourceProvider {
   static final SourceProvider _instance = SourceProvider._();
   factory SourceProvider() => _instance;
   SourceProvider._();
 
-  // Builds a fresh set of source instances. Adding a source here makes it
-  // available via the service. Kept private so callers go through [sources]
-  // (cached) or, when per-call mutation is needed, [_buildSources] directly.
-  static List<AppSource> _buildSources() => [
-    GitHub(),
-    GitLab(),
-    Codeberg(),
-    FDroid(),
-    FDroidRepo(),
-    IzzyOnDroid(),
-    SourceHut(),
-    APKPure(),
-    Aptoide(),
-    Uptodown(),
-    ItchIO(),
-    HuaweiAppGallery(),
-    Tencent(),
-    VivoAppStore(),
-    RuStore(),
-    Apk4Free(),
-    Farsroid(),
-    CoolApk(),
-    LiteAPKs(),
-    SourceForge(),
-    Jenkins(),
-    APKMirror(),
-    APKCombo(),
-    RockMods(),
-    TelegramApp(),
-    NeutronCode(),
-    DirectAPKLink(),
-    HTML(), // Must be the last entry — hostless sources are tried in order and HTML is the catch-all fallback
+  // Factories for every source, in auto-detection order: sources with hosts
+  // are matched by host, then hostless sources are tried in order. HTML is the
+  // catch-all fallback and must stay last. Adding a source means adding one
+  // entry here.
+  static final List<AppSource Function()> _sourceFactories = [
+    () => GitHub(),
+    () => GitLab(),
+    () => Codeberg(),
+    () => FDroid(),
+    () => FDroidRepo(),
+    () => IzzyOnDroid(),
+    () => SourceHut(),
+    () => APKPure(),
+    () => Aptoide(),
+    () => Uptodown(),
+    () => ItchIO(),
+    () => HuaweiAppGallery(),
+    () => Tencent(),
+    () => VivoAppStore(),
+    () => RuStore(),
+    () => Farsroid(),
+    () => SamsungGalaxyStore(),
+    () => LiteAPKs(),
+    () => Apk4Free(),
+    () => CoolApk(),
+    () => SourceForge(),
+    () => Jenkins(),
+    () => APKMirror(),
+    () => RockMods(),
+    () => TelegramApp(),
+    () => NeutronCode(),
+    () => DirectAPKLink(),
+    // HTML must stay last: hostless sources are tried in order and HTML is the
+    // catch-all fallback.
+    () => HTML(),
   ];
 
-  /// Cached, read-only source list built lazily by [_buildSources].
+  /// Cached, read-only source list built lazily from [_sourceFactories].
   /// Because sources are immutable after construction, the cache is safe.
   static List<AppSource>? _cachedSources;
-  List<AppSource> get sources => _cachedSources ??= _buildSources();
+  List<AppSource> get sources =>
+      _cachedSources ??= _sourceFactories.map((f) => f()).toList();
+
+  /// Factory lookup by persisted source identifier.
+  static Map<String, AppSource Function()>? _sourceFactoriesById;
+  static Map<String, AppSource Function()> get _sourceFactoriesByIdCache =>
+      _sourceFactoriesById ??= {
+        for (final factory in _sourceFactories)
+          factory().sourceIdentifier: factory,
+      };
 
   /// Add mass URL source classes here so they are available via the service.
   List<MassAppUrlSource> massUrlSources = [GitHubStars()];
@@ -956,15 +131,13 @@ class SourceProvider {
   AppSource getSource(String url, {String? overrideSource}) {
     url = preStandardizeUrl(url);
     if (overrideSource != null) {
-      // The override path mutates the chosen source's host config, so build a
-      // throwaway instance here rather than touching the shared cache.
-      final srcs = _buildSources().where(
-        (e) => e.sourceIdentifier == overrideSource,
-      );
-      if (srcs.isEmpty) {
+      final factory = _sourceFactoriesByIdCache[overrideSource];
+      if (factory == null) {
         throw UnsupportedURLError()..url = url;
       }
-      final res = srcs.first;
+      // The override path mutates the chosen source's host config, so use a
+      // throwaway instance rather than touching the shared cache.
+      final res = factory();
       final originalHosts = res.hosts;
       final newHost = Uri.parse(url).host;
       res.hosts = [newHost];
@@ -980,15 +153,9 @@ class SourceProvider {
     for (var s in allSources.where((element) => element.hosts.isNotEmpty)) {
       // A non-match here is expected control flow during source auto-detection,
       // so failures are intentionally not logged (they are just noise).
-      try {
-        if (RegExp(
-          '^${s.allowSubDomains ? '([^\\.]+\\.)*' : '(www\\.)?'}(${getSourceRegex(s.hosts)})\$',
-        ).hasMatch(Uri.parse(url).host)) {
-          source = s;
-          break;
-        }
-      } catch (e) {
-        // Ignore and try the next source.
+      if (s.matchesHost(Uri.parse(url).host)) {
+        source = s;
+        break;
       }
     }
     if (source == null) {
@@ -1001,7 +168,7 @@ class SourceProvider {
           s.sourceSpecificStandardizeURL(url, forSelection: true);
           source = s;
           break;
-        } catch (e) {
+        } on ObtainiumError {
           // Ignore and try the next source.
         }
       }
@@ -1012,17 +179,6 @@ class SourceProvider {
     return source;
   }
 
-  bool ifRequiredAppSpecificSettingsExist(AppSource source) {
-    for (var row in source.combinedAppSpecificSettingFormItems) {
-      for (var element in row) {
-        if (element is GeneratedFormTextField && element.required) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   String generateTempID(
     String standardUrl,
     Map<String, dynamic> additionalSettings,
@@ -1031,18 +187,47 @@ class SourceProvider {
       .toString()
       .substring(0, 12);
 
+  /// Builds a placeholder [App] for [url] when its source could not be
+  /// checked (e.g. no connection). The entry is filled in by the next
+  /// successful check, and its real package ID is adopted on first install.
+  App buildPlaceholderApp(
+    AppSource source,
+    String url,
+    Map<String, dynamic> additionalSettings, {
+    bool sourceIsOverriden = false,
+  }) {
+    final standardUrl = source.standardizeUrl(url);
+    final settings = Map<String, dynamic>.from(additionalSettings);
+    final app = App(
+      id: generateTempID(standardUrl, settings),
+      url: standardUrl,
+      author: source.name,
+      name: standardUrl,
+      latestVersion: tr('unknown'),
+      apkUrls: const [MapEntry('placeholder', 'placeholder')],
+      preferredApkIndex: 0,
+      additionalSettings: settings,
+      overrideSource: sourceIsOverriden ? source.sourceIdentifier : null,
+    );
+    return source.postProcessApp(app);
+  }
+
   Future<String> _resolveAppId(
     AppSource source,
     App? currentApp,
     Map<String, dynamic> additionalSettings,
     bool trackOnly,
     String standardUrl,
-    bool inferAppIdIfOptional,
-  ) async {
+    bool inferAppIdIfOptional, {
+    String? inferredAppId,
+  }) async {
     if (currentApp?.id != null) return currentApp!.id;
     final explicitId = additionalSettings['appId'] as String?;
-    if (explicitId != null) return explicitId;
-    if (!trackOnly &&
+    if (explicitId != null && explicitId.trim().isNotEmpty) return explicitId;
+    if (inferredAppId != null && inferredAppId.trim().isNotEmpty) {
+      return inferredAppId;
+    }
+    if ((!trackOnly || source.inferAppIdEvenWhenTrackOnly) &&
         (!source.appIdInferIsOptional ||
             (source.appIdInferIsOptional && inferAppIdIfOptional))) {
       final inferred = await source.tryInferringAppId(
@@ -1074,41 +259,75 @@ class SourceProvider {
     } on ObtainiumError catch (e) {
       throw e..withUrlContext(url);
     }
-    final APKDetails apk;
+    APKDetails apk;
     try {
-      apk = await source.getLatestAPKDetails(standardUrl, additionalSettings);
+      apk = await source.getLatestAPKDetailsWithContext(
+        standardUrl,
+        additionalSettings,
+        currentApp: currentApp,
+      );
     } on ObtainiumError catch (e) {
       throw e..withUrlContext(standardUrl);
     }
 
+    // Adding an app must honor the minimum update age too. Sources that can
+    // look back already return an older eligible release, so this only blocks
+    // sources whose latest release is too young and has no older alternative.
+    if (currentApp == null && !trackOnly) {
+      final minAgeDays = await effectiveMinUpdateAgeDays(additionalSettings);
+      if (isReleaseTooYoung(apk.releaseDate, minAgeDays)) {
+        throw MinUpdateAgeError(apk.releaseDate!, minAgeDays)
+          ..url = standardUrl;
+      }
+    }
+
+    final settingsProvider = SettingsProvider();
+    await settingsProvider.initializeSettings();
     if (!source.suppressStandardVersionExtraction) {
-      final String? extractedVersion = extractVersion(
-        additionalSettings['versionExtractionRegEx'] as String?,
-        additionalSettings['matchGroupToUse'] as String?,
+      final String? extractedVersion = extractVersionWithGlobalDefault(
+        additionalSettings,
+        settingsProvider,
         apk.version,
+        allowGlobalDefault: !source.excludeCommonSettingKeys.contains(
+          'versionExtractionRegEx',
+        ),
       );
       if (extractedVersion != null) {
-        apk.version = extractedVersion;
+        apk = apk.copyWith(version: extractedVersion);
       }
     }
 
     if (additionalSettings['releaseDateAsVersion'] == true &&
         apk.releaseDate != null) {
-      apk.version = apk.releaseDate!.microsecondsSinceEpoch.toString();
+      apk = apk.copyWith(
+        version: apk.releaseDate!.microsecondsSinceEpoch.toString(),
+      );
     }
-    apk.apkUrls = filterApks(
-      apk.apkUrls,
-      additionalSettings['apkFilterRegEx'],
-      additionalSettings['invertAPKFilter'],
+    apk = apk.copyWith(
+      apkUrls: filterApks(
+        apk.apkUrls,
+        TypedSettings(additionalSettings).getStringOrNull('apkFilterRegEx') ??
+            settingsProvider.globalApkFilterRegEx,
+        additionalSettings['invertAPKFilter'],
+      ),
     );
     if (apk.apkUrls.isEmpty && !trackOnly) {
       throw NoAPKError()..url = standardUrl;
     }
     if (additionalSettings['autoApkFilterByArch'] == true) {
-      apk.apkUrls = await filterApksByArch(apk.apkUrls);
+      apk = apk.copyWith(apkUrls: await filterApksByArch(apk.apkUrls));
       if (apk.apkUrls.isEmpty && !trackOnly) {
         throw NoAPKError()..url = standardUrl;
       }
+    }
+    var preferredApkIndex =
+        currentApp?.preferredApkIndex ??
+        (apk.apkUrls.isNotEmpty ? apk.apkUrls.length - 1 : 0);
+    if (additionalSettings['autoApkFilterByArch'] == true) {
+      preferredApkIndex = await resolvePreferredApkIndexForArchFilter(
+        apk.apkUrls,
+        preferredApkIndex,
+      );
     }
     var name = currentApp != null ? currentApp.name.trim() : '';
     name = name.isNotEmpty ? name : apk.names.name;
@@ -1120,6 +339,7 @@ class SourceProvider {
         trackOnly,
         standardUrl,
         inferAppIdIfOptional,
+        inferredAppId: apk.appId,
       ),
       url: standardUrl,
       author: apk.names.author,
@@ -1127,15 +347,14 @@ class SourceProvider {
       installedVersion: currentApp?.installedVersion,
       latestVersion: apk.version,
       apkUrls: apk.apkUrls,
-      preferredApkIndex:
-          currentApp?.preferredApkIndex ??
-          (apk.apkUrls.isNotEmpty ? apk.apkUrls.length - 1 : 0),
+      preferredApkIndex: preferredApkIndex,
       additionalSettings: additionalSettings,
       lastUpdateCheck: DateTime.now(),
       pinned: currentApp?.pinned ?? false,
       categories: currentApp?.categories ?? const [],
       releaseDate: apk.releaseDate,
       changeLog: apk.changeLog,
+      releaseUrl: apk.releaseUrl,
       overrideSource: sourceIsOverriden
           ? source.sourceIdentifier
           : currentApp?.overrideSource,
@@ -1145,6 +364,13 @@ class SourceProvider {
       otherAssetUrls: apk.allAssetUrls
           .where((a) => apk.apkUrls.indexWhere((p) => a.key == p.key) < 0)
           .toList(),
+      apkSizeBytes: apk.apkSizeBytes,
+      latestVersionChangedAt: currentApp?.latestVersionChangedAt,
+      consecutiveFailedChecks: currentApp?.consecutiveFailedChecks ?? 0,
+      isArchived: apk.isArchived,
+      newerReleasesFilteredOut: apk.newerReleasesFilteredOut,
+      updateHealthEnabled: currentApp?.updateHealthEnabled ?? true,
+      updateHealthDismissedVersion: currentApp?.updateHealthDismissedVersion,
     );
     return source.postProcessApp(finalApp);
   }
@@ -1157,7 +383,7 @@ class SourceProvider {
   }) async {
     final List<App> apps = [];
     final Map<String, dynamic> errors = {};
-    const concurrency = 4;
+    const concurrency = kDefaultFetchConcurrency;
     for (var i = 0; i < urls.length; i += concurrency) {
       final end = i + concurrency > urls.length ? urls.length : i + concurrency;
       final batch = urls.sublist(i, end);
@@ -1165,7 +391,7 @@ class SourceProvider {
         batch.map((url) async {
           try {
             if (alreadyAddedUrls.contains(url)) {
-              throw ObtainiumError(tr('appAlreadyAdded'));
+              throw ObtainiumError('${tr('appAlreadyAdded')} ($url)');
             }
             final source = sourceOverride ?? getSource(url);
             return await getApp(
@@ -1192,674 +418,4 @@ class SourceProvider {
     }
     return [apps, errors];
   }
-}
-
-/// Type-safe wrapper around [App.additionalSettings] that eliminates
-/// manual casts and null checks when reading per-source configuration values.
-///
-/// Usage:
-/// ```dart
-/// if (app.settings.getBool('trackOnly')) { ... }
-/// String? regex = app.settings.getStringOrNull('apkFilterRegEx');
-/// ```
-class TypedSettings {
-  final Map<String, dynamic> _raw;
-
-  const TypedSettings(Map<String, dynamic> raw) : _raw = raw;
-
-  bool getBool(String key, {bool defaultValue = false}) {
-    final val = _raw[key];
-    if (val == null) return defaultValue;
-    if (val is bool) return val;
-    if (val is String) return val == 'true';
-    return defaultValue;
-  }
-
-  int? getIntOrNull(String key) {
-    final val = _raw[key];
-    if (val is int) return val;
-    if (val is String) return int.tryParse(val);
-    return null;
-  }
-
-  String? getStringOrNull(String key) {
-    final val = _raw[key];
-    if (val == null) return null;
-    if (val is String) return val.isNotEmpty ? val : null;
-    return val.toString();
-  }
-
-  String getString(String key, {String defaultValue = ''}) =>
-      getStringOrNull(key) ?? defaultValue;
-
-  @override
-  String toString() => _raw.toString();
-}
-
-class HttpService {
-  static const int maxRedirects = 10;
-
-  HttpClient createHttpClient(bool insecure) {
-    final client = HttpClient();
-    if (insecure) {
-      client.badCertificateCallback =
-          (X509Certificate cert, String host, int port) => true;
-    }
-    return client;
-  }
-
-  String ensureAbsoluteUrl(String ambiguousUrl, Uri referenceAbsoluteUrl) {
-    try {
-      ambiguousUrl = ambiguousUrl.trim();
-      if (Uri.parse(ambiguousUrl).isAbsolute) {
-        return ambiguousUrl;
-      }
-    } on FormatException {
-      // Non-parsable URL, fall through to resolve logic below
-    }
-    return referenceAbsoluteUrl.resolve(ambiguousUrl).toString();
-  }
-
-  /// Performs an HTTP request with redirect following, returning the final URL, client, and streamed response.
-  Future<MapEntry<Uri, MapEntry<HttpClient, HttpClientResponse>>>
-  sourceRequestStreamResponse(
-    String method,
-    String url,
-    Map<String, String>? requestHeaders,
-    Map<String, dynamic> additionalSettings, {
-    bool followRedirects = true,
-    Object? postBody,
-  }) async {
-    var currentUrl = Uri.parse(url);
-    var redirectCount = 0;
-    List<Cookie> cookies = [];
-    HttpClient? httpClient;
-    while (redirectCount < maxRedirects) {
-      httpClient = createHttpClient(
-        additionalSettings['allowInsecure'] == true,
-      );
-      final request = await httpClient.openUrl(method, currentUrl);
-      if (requestHeaders != null) {
-        requestHeaders.forEach((key, value) {
-          request.headers.set(key, value);
-        });
-      }
-      request.cookies.addAll(cookies);
-      request.followRedirects = false;
-      if (postBody != null) {
-        request.headers.contentType = ContentType.json;
-        request.write(jsonEncode(postBody));
-      }
-      final response = await request.close();
-
-      if (followRedirects &&
-          (response.statusCode >= 300 && response.statusCode <= 399)) {
-        final location = response.headers.value(HttpHeaders.locationHeader);
-        if (location != null) {
-          currentUrl = Uri.parse(ensureAbsoluteUrl(location, currentUrl));
-          redirectCount++;
-          cookies = response.cookies;
-          httpClient.close();
-          httpClient = null;
-          continue;
-        }
-      }
-
-      return MapEntry(currentUrl, MapEntry(httpClient, response));
-    }
-    httpClient?.close();
-    throw ObtainiumError(tr('tooManyRedirects'));
-  }
-
-  Future<http.Response> httpClientResponseStreamToFinalResponse(
-    HttpClient httpClient,
-    String method,
-    String url,
-    HttpClientResponse response,
-  ) async {
-    try {
-      final bytes = (await response.fold<BytesBuilder>(
-        BytesBuilder(),
-        (b, d) => b..add(d),
-      )).toBytes();
-
-      final headers = <String, String>{};
-      response.headers.forEach((name, values) {
-        headers[name] = values.join(', ');
-      });
-
-      return http.Response.bytes(
-        bytes,
-        response.statusCode,
-        headers: headers,
-        request: http.Request(method, Uri.parse(url)),
-      );
-    } finally {
-      httpClient.close();
-    }
-  }
-
-  ObtainiumError getHttpError(http.Response res) {
-    if (res.statusCode == 404) return NoReleasesError();
-    if (res.statusCode == 429 || res.statusCode == 403) {
-      final retryAfter = res.headers['retry-after'];
-      final secs = retryAfter != null ? int.tryParse(retryAfter) : null;
-      if (secs != null) return RateLimitError((secs / 60).ceil());
-      return RateLimitError(1);
-    }
-    return ObtainiumError(
-      (res.reasonPhrase != null && res.reasonPhrase!.isNotEmpty)
-          ? res.reasonPhrase!
-          : tr('errorWithHttpStatusCode', args: [res.statusCode.toString()]),
-      code: 'HTTP_ERROR',
-    );
-  }
-}
-
-class VersionService {
-  static const defaultMatchGroup = '0';
-
-  static final List<String> standardVersionRegExStrings =
-      _generateStandardVersionRegExStrings();
-
-  static final List<MapEntry<String, RegExp>> strictStandardVersionRegExes =
-      standardVersionRegExStrings
-          .map((p) => MapEntry(p, RegExp('^$p\$')))
-          .toList();
-
-  static final List<MapEntry<String, RegExp>> looseStandardVersionRegExes =
-      standardVersionRegExStrings.map((p) => MapEntry(p, RegExp(p))).toList();
-
-  static List<String> _generateStandardVersionRegExStrings() {
-    final basics = [
-      '[0-9]+',
-      '[0-9]+\\.[0-9]+',
-      '[0-9]+\\.[0-9]+\\.[0-9]+',
-      '[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+',
-    ];
-    final preSuffixes = ['-', '\\+'];
-    final suffixes = [
-      'alpha',
-      'beta',
-      'rc',
-      'pre',
-      'dev',
-      'snapshot',
-      'nightly',
-      'ose',
-      '[0-9]+',
-    ];
-    final finals = ['\\+[0-9]+', '[0-9]+'];
-    final List<String> results = [];
-    for (var b in basics) {
-      results.add(b);
-      for (var p in preSuffixes) {
-        for (var s in suffixes) {
-          results.add('$b$s');
-          results.add('$b$p$s');
-          for (var f in finals) {
-            results.add('$b$s$f');
-            results.add('$b$p$s$f');
-          }
-        }
-      }
-    }
-    return results;
-  }
-
-  String? regExValidator(String? value) {
-    if (value == null || value.isEmpty) {
-      return null;
-    }
-    try {
-      RegExp(value);
-    } catch (e) {
-      return tr('invalidRegEx');
-    }
-    return null;
-  }
-
-  /// Replaces `$N` references in a string with the corresponding regex match groups.
-  String? replaceMatchGroupsInString(
-    RegExpMatch match,
-    String matchGroupString,
-  ) {
-    if (RegExp('^\\d+\$').hasMatch(matchGroupString)) {
-      matchGroupString = '\$$matchGroupString';
-    }
-    final numberRegex = RegExp(r'\$\d+');
-    final numbers = numberRegex.allMatches(matchGroupString);
-    if (numbers.isEmpty) {
-      return null;
-    }
-    var outputString = matchGroupString;
-    for (final numberMatch in numbers) {
-      final number = numberMatch.group(0)!;
-      final matchGroup = match.group(int.parse(number.substring(1))) ?? '';
-      final isEscaped = outputString.contains('\\$number');
-      if (!isEscaped) {
-        outputString = outputString.replaceAll(number, matchGroup);
-      } else {
-        outputString = outputString.replaceAll('\\$number', number);
-      }
-    }
-    return outputString;
-  }
-
-  /// Applies a version extraction regex to a string and returns the captured match group.
-  String? extractVersion(
-    String? versionExtractionRegEx,
-    String? matchGroupString,
-    String stringToCheck,
-  ) {
-    if (versionExtractionRegEx?.isNotEmpty == true) {
-      String? version = stringToCheck;
-      final match = RegExp(versionExtractionRegEx!).allMatches(version);
-      if (match.isEmpty) {
-        throw NoVersionError();
-      }
-      matchGroupString = matchGroupString?.trim() ?? '';
-      if (matchGroupString.isEmpty) {
-        matchGroupString = defaultMatchGroup;
-      }
-      version = replaceMatchGroupsInString(match.last, matchGroupString);
-      if (version?.isNotEmpty != true) {
-        throw NoVersionError();
-      }
-      return version!;
-    } else {
-      return null;
-    }
-  }
-
-  Set<String> findStandardFormatsForVersion(String version, bool strict) {
-    final Set<String> results = {};
-    final patterns = strict
-        ? strictStandardVersionRegExes
-        : looseStandardVersionRegExes;
-    for (var entry in patterns) {
-      if (entry.value.hasMatch(version)) {
-        results.add(entry.key);
-      }
-    }
-    return results;
-  }
-
-  bool doStringsMatchUnderRegEx(String pattern, String value1, String value2) {
-    final r = RegExp(pattern);
-    final m1 = r.firstMatch(value1);
-    final m2 = r.firstMatch(value2);
-    return m1 != null && m2 != null
-        ? value1.substring(m1.start, m1.end) ==
-              value2.substring(m2.start, m2.end)
-        : false;
-  }
-}
-
-class ApkFilterService {
-  static const List<String> apkContainerExtensions = [
-    '.apk',
-    '.xapk',
-    '.apkm',
-    '.apks',
-  ];
-
-  static const List<String> archiveExtensions = ['.zip'];
-
-  static const List<String> tarballExtensions = [
-    '.tar.gz',
-    '.tgz',
-    '.tar.bz2',
-    '.tar.xz',
-  ];
-
-  static bool isApkOrContainerFile(
-    String name, {
-    bool includeArchives = false,
-    bool includeTarballs = false,
-  }) {
-    final lower = name.toLowerCase();
-    bool endsWithAny(List<String> exts) => exts.any(lower.endsWith);
-    return endsWithAny(apkContainerExtensions) ||
-        (includeArchives && endsWithAny(archiveExtensions)) ||
-        (includeTarballs && endsWithAny(tarballExtensions));
-  }
-
-  List<MapEntry<String, String>> getApkUrlsFromUrls(List<String> urls) =>
-      urls.map((e) {
-        final segments = e.split('/').where((el) => el.trim().isNotEmpty);
-        final apkSegs = segments.where((s) => isApkOrContainerFile(s));
-        return MapEntry(apkSegs.isNotEmpty ? apkSegs.last : segments.last, e);
-      }).toList();
-
-  List<MapEntry<String, String>> filterApks(
-    List<MapEntry<String, String>> apkUrls,
-    String? apkFilterRegEx,
-    bool? invert,
-  ) {
-    if (apkFilterRegEx?.isNotEmpty == true) {
-      final reg = RegExp(apkFilterRegEx!);
-      apkUrls = apkUrls.where((element) {
-        final hasMatch = reg.hasMatch(element.key);
-        return invert == true ? !hasMatch : hasMatch;
-      }).toList();
-    }
-    return apkUrls;
-  }
-
-  Future<List<MapEntry<String, String>>> filterApksByArch(
-    List<MapEntry<String, String>> apkUrls,
-    List<String> abis, {
-    bool preferSplits = true,
-  }) async {
-    if (apkUrls.length > 1) {
-      for (var abi in abis) {
-        final urls2 = apkUrls
-            .where(
-              (element) => RegExp(
-                '.*$abi.*',
-                caseSensitive: false,
-              ).hasMatch(element.key),
-            )
-            .toList();
-        if (urls2.isNotEmpty && urls2.length < apkUrls.length) {
-          apkUrls = urls2;
-          break;
-        }
-      }
-    }
-    return apkUrls;
-  }
-}
-
-Map<String, dynamic> _migrateAppToHTML(
-  Map<String, dynamic> json,
-  Map<String, dynamic> additionalSettings, {
-  required String newUrl,
-  Map<String, dynamic>? overrides,
-}) {
-  json['url'] = newUrl;
-  final replacement = getDefaultValuesFromFormItems(
-    HTML().combinedAppSpecificSettingFormItems,
-  );
-  for (var s in replacement.keys) {
-    if (additionalSettings.containsKey(s)) {
-      replacement[s] = additionalSettings[s];
-    }
-  }
-  if (overrides != null) replacement.addAll(overrides);
-  return replacement;
-}
-
-/// Migrates old-style `additionalData` array (list of strings) to the
-/// newer `additionalSettings` map, keyed by form-item key.
-void _migrateAdditionalDataToSettings(
-  Map<String, dynamic> json,
-  Map<String, dynamic> additionalSettings,
-  List<GeneratedFormItem> formItems,
-) {
-  if (json['additionalData'] == null) return;
-  final decoded = jsonDecode(json['additionalData']);
-  if (decoded is! List) return;
-  final List<String> temp = List<String>.from(decoded);
-  temp.asMap().forEach((i, value) {
-    if (i < formItems.length) {
-      if (formItems[i] is GeneratedFormSwitch) {
-        additionalSettings[formItems[i].key] = value == 'true';
-      } else {
-        additionalSettings[formItems[i].key] = value;
-      }
-    }
-  });
-  additionalSettings['trackOnly'] =
-      json['trackOnly'] == 'true' || json['trackOnly'] == true;
-  additionalSettings['noVersionDetection'] =
-      json['noVersionDetection'] == 'true' ||
-      json['noVersionDetection'] == true;
-}
-
-/// Converts legacy booleans `noVersionDetection` / `releaseDateAsVersion`
-/// to the current `versionDetection` string dropdown and back.
-void _migrateVersionDetectionFormat(Map<String, dynamic> additionalSettings) {
-  if (additionalSettings['noVersionDetection'] == true) {
-    additionalSettings['versionDetection'] = 'noVersionDetection';
-    if (additionalSettings['releaseDateAsVersion'] == true) {
-      additionalSettings['versionDetection'] = 'releaseDateAsVersion';
-    }
-    additionalSettings.remove('noVersionDetection');
-    additionalSettings.remove('releaseDateAsVersion');
-  }
-  if (additionalSettings['versionDetection'] == 'standardVersionDetection') {
-    additionalSettings['versionDetection'] = true;
-  } else if (additionalSettings['versionDetection'] == 'noVersionDetection') {
-    additionalSettings['versionDetection'] = false;
-  } else if (additionalSettings['versionDetection'] == 'releaseDateAsVersion') {
-    additionalSettings['versionDetection'] = false;
-    additionalSettings['releaseDateAsVersion'] = true;
-  }
-}
-
-/// Converts legacy `supportFixedAPKURL` bool to `defaultPseudoVersioningMethod`.
-void _migratePseudoVersioningMethod(
-  Map<String, dynamic> originalAdditionalSettings,
-  Map<String, dynamic> additionalSettings,
-) {
-  if (originalAdditionalSettings['supportFixedAPKURL'] == true) {
-    additionalSettings['defaultPseudoVersioningMethod'] = 'partialAPKHash';
-  } else if (originalAdditionalSettings['supportFixedAPKURL'] == false) {
-    additionalSettings['defaultPseudoVersioningMethod'] = 'APKLinkHash';
-  }
-}
-
-/// Ensures every known form item's value is coerced to its declared type.
-void _coerceAdditionalSettingTypes(
-  Map<String, dynamic> additionalSettings,
-  List<GeneratedFormItem> formItems,
-) {
-  for (var item in formItems) {
-    if (additionalSettings[item.key] != null) {
-      additionalSettings[item.key] = item.ensureType(
-        additionalSettings[item.key],
-      );
-    }
-  }
-}
-
-/// Normalises `apkUrls` to the current 2D-list JSON format.
-void _migrateApkUrlsFormat(Map<String, dynamic> json) {
-  if (json['apkUrls'] == null) return;
-  final apkUrlJson = jsonDecode(json['apkUrls']);
-  List<MapEntry<String, String>> apkUrls;
-  try {
-    apkUrls = getApkUrlsFromUrls(List<String>.from(apkUrlJson));
-  } catch (e) {
-    apkUrls = assumed2DlistToStringMapList(List<dynamic>.from(apkUrlJson));
-  }
-  json['apkUrls'] = jsonEncode(stringMapListTo2DList(apkUrls));
-}
-
-/// Applies HTML-source-specific one-time migrations: key renames,
-/// intermediate-link format upgrade, and legacy-source → HTML conversions
-/// (Steam, Signal, WhatsApp, VLC).
-Map<String, dynamic> _migrateHtmlSpecificMigrations(
-  Map<String, dynamic> json,
-  Map<String, dynamic> originalAdditionalSettings,
-  Map<String, dynamic> additionalSettings,
-) {
-  if (originalAdditionalSettings['sortByFileNamesNotLinks'] != null) {
-    additionalSettings['sortByLastLinkSegment'] =
-        originalAdditionalSettings['sortByFileNamesNotLinks'];
-  }
-  if (originalAdditionalSettings['intermediateLinkRegex'] != null &&
-      additionalSettings['intermediateLinkRegex']?.isNotEmpty != true) {
-    additionalSettings['intermediateLink'] = [
-      {
-        'customLinkFilterRegex':
-            originalAdditionalSettings['intermediateLinkRegex'],
-        'filterByLinkText':
-            originalAdditionalSettings['intermediateLinkByText'],
-      },
-    ];
-  }
-  if ((additionalSettings['intermediateLink']?.length ?? 0) > 0) {
-    additionalSettings['intermediateLink'] =
-        additionalSettings['intermediateLink'].where((e) {
-          return e['customLinkFilterRegex']?.isNotEmpty == true;
-        }).toList();
-  }
-
-  final legacySteamSourceApps = ['steam', 'steam-chat-app'];
-  if (legacySteamSourceApps.contains(additionalSettings['app'] ?? '')) {
-    additionalSettings = _migrateAppToHTML(
-      json,
-      additionalSettings,
-      newUrl: '${json['url']}/mobile',
-      overrides: {
-        'customLinkFilterRegex':
-            '/${additionalSettings['app']}-(([0-9]+\\.?){1,})\\.apk',
-        'versionExtractionRegEx':
-            '/${additionalSettings['app']}-(([0-9]+\\.?){1,})\\.apk',
-        'matchGroupToUse': '\$1',
-      },
-    );
-  }
-  if (json['url'] == 'https://signal.org' &&
-      json['id'] == 'org.thoughtcrime.securesms' &&
-      json['author'] == 'Signal' &&
-      json['name'] == 'Signal' &&
-      json['overrideSource'] == null &&
-      additionalSettings['trackOnly'] == false &&
-      additionalSettings['versionExtractionRegEx'] == '' &&
-      json['lastUpdateCheck'] != null) {
-    additionalSettings = _migrateAppToHTML(
-      json,
-      additionalSettings,
-      newUrl: 'https://updates.signal.org/android/latest.json',
-      overrides: {'versionExtractionRegEx': r'\d+.\d+.\d+'},
-    );
-  }
-  if (json['url'] == 'https://whatsapp.com' &&
-      json['id'] == 'com.whatsapp' &&
-      json['author'] == 'Meta' &&
-      json['name'] == 'WhatsApp' &&
-      json['overrideSource'] == null &&
-      additionalSettings['trackOnly'] == false &&
-      additionalSettings['versionExtractionRegEx'] == '' &&
-      json['lastUpdateCheck'] != null) {
-    additionalSettings = _migrateAppToHTML(
-      json,
-      additionalSettings,
-      newUrl: 'https://whatsapp.com/android',
-      overrides: {'refreshBeforeDownload': true},
-    );
-  }
-  if (json['url'] == 'https://videolan.org' &&
-      json['id'] == 'org.videolan.vlc' &&
-      json['author'] == 'VideoLAN' &&
-      json['name'] == 'VLC' &&
-      json['overrideSource'] == null &&
-      additionalSettings['trackOnly'] == false &&
-      additionalSettings['versionExtractionRegEx'] == '' &&
-      json['lastUpdateCheck'] != null) {
-    additionalSettings = _migrateAppToHTML(
-      json,
-      additionalSettings,
-      newUrl: 'https://www.videolan.org/vlc/download-android.html',
-      overrides: {
-        'refreshBeforeDownload': true,
-        'intermediateLink': <Map<String, dynamic>>[
-          {
-            'customLinkFilterRegex': 'APK',
-            'filterByLinkText': true,
-            'skipSort': false,
-            'reverseSort': false,
-            'sortByLastLinkSegment': false,
-          },
-          {
-            'customLinkFilterRegex': r'arm64-v8a\.apk$',
-            'filterByLinkText': false,
-            'skipSort': false,
-            'reverseSort': false,
-            'sortByLastLinkSegment': false,
-          },
-        ],
-        'versionExtractionRegEx': '/vlc-android/([^/]+)/',
-        'matchGroupToUse': '1',
-      },
-    );
-  }
-  return additionalSettings;
-}
-
-/// Migrates F-Droid cloudflare URLs to override-source and auto-detects
-/// third-party F-Droid repo URLs.
-void _migrateFdroidOverrides(Map<String, dynamic> json) {
-  final overrideSourceWasUndefined = !json.keys.contains('overrideSource');
-  if ((json['url'] as String).startsWith('https://cloudflare.f-droid.org')) {
-    json['overrideSource'] = FDroid().sourceIdentifier;
-  } else if (overrideSourceWasUndefined) {
-    final RegExpMatch? match = RegExp(
-      '^https?://.+/fdroid/([^/]+(/|\\?)|[^/]+\$)',
-    ).firstMatch(json['url'] as String);
-    if (match != null) {
-      json['overrideSource'] = FDroidRepo().sourceIdentifier;
-    }
-  }
-}
-
-/// Applies any legacy JSON transformations so the stored [json] matches the
-/// current schema. All transformations are idempotent, so they run on every
-/// load.
-Map<String, dynamic> appJSONCompatibilityModifiers(Map<String, dynamic> json) {
-  final source = SourceProvider().getSource(
-    json['url'],
-    overrideSource: json['overrideSource'],
-  );
-  final formItems = source.flatCombinedFormItemsReadOnly;
-  Map<String, dynamic> additionalSettings = getDefaultValuesFromFormItems([
-    formItems,
-  ]);
-  Map<String, dynamic> originalAdditionalSettings = {};
-  if (json['additionalSettings'] != null) {
-    originalAdditionalSettings = Map<String, dynamic>.from(
-      jsonDecode(json['additionalSettings']),
-    );
-    additionalSettings.addEntries(originalAdditionalSettings.entries);
-  }
-
-  _migrateAdditionalDataToSettings(json, additionalSettings, formItems);
-  _migrateVersionDetectionFormat(additionalSettings);
-  _migratePseudoVersioningMethod(
-    originalAdditionalSettings,
-    additionalSettings,
-  );
-  _coerceAdditionalSettingTypes(additionalSettings, formItems);
-
-  int preferredApkIndex = json['preferredApkIndex'] == null
-      ? 0
-      : json['preferredApkIndex'] as int;
-  if (preferredApkIndex < 0) {
-    preferredApkIndex = 0;
-  }
-  json['preferredApkIndex'] = preferredApkIndex;
-  _migrateApkUrlsFormat(json);
-
-  if (additionalSettings['autoApkFilterByArch'] == null) {
-    additionalSettings['autoApkFilterByArch'] = false;
-  }
-  if (additionalSettings['dontSortReleasesList'] == true) {
-    additionalSettings['sortMethodChoice'] = 'none';
-  }
-
-  if (source is HTML) {
-    additionalSettings = _migrateHtmlSpecificMigrations(
-      json,
-      originalAdditionalSettings,
-      additionalSettings,
-    );
-  }
-
-  json['additionalSettings'] = jsonEncode(additionalSettings);
-  _migrateFdroidOverrides(json);
-  return json;
 }

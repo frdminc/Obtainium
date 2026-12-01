@@ -6,14 +6,28 @@ import 'package:obtainium/providers/source_provider.dart';
 
 class VivoAppStore extends AppSource {
   static const appDetailUrl =
-      'https://h5coml.vivo.com.cn/h5coml/appdetail_h5/browser_v2/index.html?appId=';
+      'https://detail-browser.vivo.com.cn/v115/index.html?appId=';
+  static const appDetailJsonUrl =
+      'https://h5-api.appstore.vivo.com.cn/detailInfo?appId=';
+  static const apkDownloadUrl =
+      'https://appstore.vivo.com.cn/appinfo/downloadApkFile?id=';
+  static const appSearchUrl =
+      'https://h5-api.appstore.vivo.com.cn/h5appstore/search/result-list?app_version=2100&page_index=1&apps_per_page=20&target=local&cfrom=2&key=';
+
+  @override
+  String get name => tr('vivoAppStore');
 
   VivoAppStore() {
-    name = tr('vivoAppStore');
-    hosts = ['h5.appstore.vivo.com.cn', 'h5coml.vivo.com.cn'];
+    hosts = [
+      'h5.appstore.vivo.com.cn',
+      'h5coml.vivo.com.cn',
+      'detail-browser.vivo.com.cn',
+    ];
     naiveStandardVersionDetection = true;
     canSearch = true;
     allowOverride = false;
+    // Vivo's download/detail endpoints redirect to plain-HTTP CDN URLs.
+    allowInsecureRedirects = true;
   }
 
   @override
@@ -28,7 +42,7 @@ class VivoAppStore extends AppSource {
     Map<String, dynamic> additionalSettings = const {},
   }) async {
     final json = await getDetailJson(standardUrl, additionalSettings);
-    return json['package_name'];
+    return _packageName(json['package_name']);
   }
 
   @override
@@ -38,25 +52,32 @@ class VivoAppStore extends AppSource {
   ) async {
     try {
       final json = await getDetailJson(standardUrl, additionalSettings);
-      final versionName = json['version_name']?.toString();
-      final apkUrl = json['download_url']?.toString();
-      if (versionName == null) {
+      final versionName = json['version_name']?.toString().trim();
+      final id = json['id']?.toString().trim();
+      if (versionName == null || versionName.isEmpty) {
         throw NoVersionError();
       }
-      if (apkUrl == null) {
+      if (id == null || id.isEmpty) {
         throw NoAPKError();
       }
-      final appName = json['title_zh']?.toString() ?? tr('app');
-      final packageName = json['package_name']?.toString() ?? '';
+      final apkUrl = '$apkDownloadUrl${Uri.encodeQueryComponent(id)}';
+      final packageName = _packageName(json['package_name']);
+      final appName = json['title_zh']?.toString().trim();
       final versionCode = json['version_code']?.toString() ?? '';
-      final developer = json['developer']?.toString() ?? name;
+      final developer = json['developer']?.toString().trim();
       final uploadTime = json['upload_time']?.toString();
-      final apkName = '${packageName}_$versionCode.apk';
+      final apkName = '${packageName ?? ''}_$versionCode.apk';
       return APKDetails(
         versionName,
         [MapEntry(apkName, apkUrl)],
-        AppNames(developer, appName),
+        AppNames(
+          developer != null && developer.isNotEmpty ? developer : name,
+          appName != null && appName.isNotEmpty
+              ? appName
+              : packageName ?? tr('app'),
+        ),
         releaseDate: uploadTime != null ? DateTime.tryParse(uploadTime) : null,
+        appId: packageName,
       );
     } catch (e) {
       rethrowOrWrapError(e);
@@ -68,13 +89,9 @@ class VivoAppStore extends AppSource {
     String query, {
     Map<String, dynamic> querySettings = const {},
   }) async {
-    const apiBaseUrl =
-        'https://h5-api.appstore.vivo.com.cn/h5appstore/search/result-list?app_version=2100&page_index=1&apps_per_page=20&target=local&cfrom=2&key=';
-    final searchUrl = '$apiBaseUrl${Uri.encodeQueryComponent(query)}';
+    final searchUrl = '$appSearchUrl${Uri.encodeQueryComponent(query)}';
     final response = await sourceRequest(searchUrl, {});
-    if (response.statusCode != 200) {
-      throw getObtainiumHttpError(response);
-    }
+    ensureHttpSuccess(response);
     final json = jsonDecode(response.body);
     if (json['code'] != 0 ||
         json['data']?['appSearchResponse']?['result'] != true) {
@@ -83,10 +100,17 @@ class VivoAppStore extends AppSource {
     final Map<String, List<String>> results = {};
     final resultsJson = json['data']?['appSearchResponse']?['value'];
     if (resultsJson is List) {
-      for (var item in resultsJson) {
-        results['$appDetailUrl${item['id']}'] = [
-          item['title_zh'].toString(),
-          item['developer'].toString(),
+      for (final item in resultsJson) {
+        if (item is! Map) continue;
+        final rawId = item['id'];
+        if (rawId is! String && rawId is! num) continue;
+        final id = rawId.toString().trim();
+        final title = item['title_zh'];
+        if (id.isEmpty || title is! String || title.trim().isEmpty) continue;
+        final developer = item['developer']?.toString().trim();
+        results['$appDetailUrl${Uri.encodeQueryComponent(id)}'] = [
+          title.trim(),
+          developer != null && developer.isNotEmpty ? developer : name,
         ];
       }
     }
@@ -98,15 +122,12 @@ class VivoAppStore extends AppSource {
     Map<String, dynamic> additionalSettings,
   ) async {
     final vivoAppId = parseVivoAppId(standardUrl);
-    const apiBaseUrl = 'https://h5-api.appstore.vivo.com.cn/detail/';
-    const params = '?frompage=messageh5&app_version=2100';
-    final detailUrl = '$apiBaseUrl${Uri.encodeComponent(vivoAppId)}$params';
+    final detailUrl = '$appDetailJsonUrl${Uri.encodeComponent(vivoAppId)}';
     final response = await sourceRequest(detailUrl, additionalSettings);
-    if (response.statusCode != 200) {
-      throw getObtainiumHttpError(response);
-    }
+    ensureHttpSuccess(response);
     final json = jsonDecode(response.body);
-    if (json['id'] == null) {
+    if (json is! Map<String, dynamic> ||
+        json['id']?.toString().trim().isNotEmpty != true) {
       throw NoReleasesError();
     }
     return json;
@@ -120,5 +141,15 @@ class VivoAppStore extends AppSource {
       throw InvalidURLError(name);
     }
     return appId;
+  }
+
+  String? _packageName(Object? value) {
+    if (value is! String) return null;
+    final package = value.trim();
+    return RegExp(
+          r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$',
+        ).hasMatch(package)
+        ? package
+        : null;
   }
 }

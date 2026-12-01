@@ -3,15 +3,45 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:http/http.dart';
-import 'package:obtainium/app_sources/html.dart';
+import 'package:obtainium/utils/string_compare.dart';
 import 'package:obtainium/components/generated_form_model.dart';
 import 'package:obtainium/custom_errors.dart';
-import 'package:obtainium/providers/apps_provider.dart';
-import 'package:obtainium/providers/logs_provider.dart';
+import 'package:obtainium/core/logging/app_logger.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/utils/update_health.dart';
+import 'package:obtainium/utils/min_update_age.dart';
+
+DateTime? newestAssetDateFromRelease(dynamic release) {
+  if (release is! Map) return null;
+  final allAssets = release['assets'] as List<dynamic>?;
+  final filteredAssets = release['filteredAssets'] as List<dynamic>?;
+  final assets = filteredAssets?.isNotEmpty == true
+      ? filteredAssets
+      : allAssets;
+  final dates = assets
+      ?.map((asset) {
+        final updated = asset?['updated_at'] ?? asset?['created_at'];
+        return updated is String ? DateTime.tryParse(updated) : null;
+      })
+      .whereType<DateTime>()
+      .toList();
+  if (dates == null || dates.isEmpty) return null;
+  dates.sort((a, b) => b.compareTo(a));
+  return dates.first;
+}
+
+bool isReleaseExcluded(
+  dynamic release, {
+  required bool includePrereleases,
+  required bool includeDrafts,
+}) =>
+    (!includePrereleases && release['prerelease'] == true) ||
+    (!includeDrafts && release['draft'] == true);
 
 class GitHub extends AppSource {
+  static const int _fallbackCacheSeconds = 3600;
+
   GitHub({bool hostChanged = false}) {
     name = 'GitHub';
     hosts = ['github.com'];
@@ -31,12 +61,12 @@ class GitHub extends AppSource {
       password: true,
       required: false,
       helpUrl:
-          'https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token',
+          'https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token',
     ),
     GeneratedFormTextField(
       'GHReqPrefix',
       label: tr('GHReqPrefix'),
-      hint: 'gh-proxy.org',
+      hint: 'gh-proxy.com',
       required: false,
       additionalValidators: [
         (value) {
@@ -65,10 +95,18 @@ class GitHub extends AppSource {
   @override
   List<List<GeneratedFormItem>>
   get additionalSourceAppSpecificSettingFormItems => [
+    [GeneratedFormHeader(label: tr('sectionReleaseOptions'))],
     [
       GeneratedFormSwitch(
         'includePrereleases',
         label: tr('includePrereleases'),
+        value: false,
+      ),
+    ],
+    [
+      GeneratedFormSwitch(
+        'includeDrafts',
+        label: tr('includeDrafts'),
         value: false,
       ),
     ],
@@ -86,6 +124,13 @@ class GitHub extends AppSource {
       ),
     ],
     [
+      GeneratedFormSwitch(
+        'invertReleaseTitlesFilter',
+        label: '${tr('invertRegEx')} (${tr('filterReleaseTitlesByRegEx')})',
+        value: false,
+      ),
+    ],
+    [
       GeneratedFormTextField(
         'filterReleaseNotesByRegEx',
         label: tr('filterReleaseNotesByRegEx'),
@@ -95,6 +140,13 @@ class GitHub extends AppSource {
             return regExValidator(value);
           },
         ],
+      ),
+    ],
+    [
+      GeneratedFormSwitch(
+        'invertReleaseNotesFilter',
+        label: '${tr('invertRegEx')} (${tr('filterReleaseNotesByRegEx')})',
+        value: false,
       ),
     ],
     [GeneratedFormSwitch('verifyLatestTag', label: tr('verifyLatestTag'))],
@@ -211,18 +263,14 @@ class GitHub extends AppSource {
               return appIds.first;
             }
           } catch (err) {
-            unawaited(
-              LogsProvider().add(
-                'Error parsing build.gradle from ${res.request?.url.toString() ?? standardUrl}: ${err.toString()}',
-              ),
+            AppLogger.info(
+              'Error parsing build.gradle from ${res.request?.url.toString() ?? standardUrl}: ${err.toString()}',
             );
           }
         }
       } catch (err) {
-        unawaited(
-          LogsProvider().add(
-            'Failed to extract ID from build.gradle or APK: ${err.toString()}',
-          ),
+        AppLogger.info(
+          'Failed to extract ID from build.gradle or APK: ${err.toString()}',
         );
       }
     }
@@ -245,7 +293,11 @@ class GitHub extends AppSource {
     String url, {
     bool forAPKDownload = false,
   }) async {
-    final token = await getTokenIfAny(additionalSettings);
+    // A request with skipAuth is retried without the configured token (e.g.
+    // after the token was rejected for this repository); see #3211.
+    final token = additionalSettings['skipAuth'] == true
+        ? null
+        : await getTokenIfAny(additionalSettings);
     final headers = <String, String>{};
     if (token != null && token.isNotEmpty) {
       headers[HttpHeaders.authorizationHeader] = 'Token $token';
@@ -304,8 +356,47 @@ class GitHub extends AppSource {
     return reqUrl;
   }
 
-  Future<String> getAPIHost(Map<String, dynamic> additionalSettings) async =>
-      'https://api.${hosts[0]}';
+  Future<String> getAPIHost(Map<String, dynamic> additionalSettings) async {
+    final host = hosts.isNotEmpty ? hosts[0] : 'github.com';
+    if (host == 'github.com' || host == 'www.github.com') {
+      return 'https://api.github.com';
+    }
+    return 'https://$host/api/v3';
+  }
+
+  /// Whether [res] is a 401/403 whose JSON body says the configured token is
+  /// the problem (e.g. "Resource not accessible by personal access token").
+  static bool _isAuthRejection(Response res) {
+    if (res.statusCode != 401 && res.statusCode != 403) return false;
+    try {
+      final message = (jsonDecode(res.body)['message'] as String? ?? '')
+          .toLowerCase();
+      return message.contains('access token') ||
+          message.contains('bad credentials');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Runs [url] through [sourceRequest], retrying without the configured
+  /// token when GitHub rejects the authenticated request (a token that is not
+  /// authorized for this repository must not block updates of public repos).
+  Future<Response> _sourceRequestWithAuthFallback(
+    String url,
+    Map<String, dynamic> additionalSettings,
+  ) async {
+    var res = await sourceRequest(url, additionalSettings);
+    if (_isAuthRejection(res)) {
+      AppLogger.info(
+        'GitHub request for $url rejected due to token access, retrying without token.',
+      );
+      res = await sourceRequest(
+        url,
+        Map<String, dynamic>.from(additionalSettings)..['skipAuth'] = true,
+      );
+    }
+    return res;
+  }
 
   Future<String> convertStandardUrlToAPIUrl(
     String standardUrl,
@@ -320,20 +411,21 @@ class GitHub extends AppSource {
   /// from the GitHub API for a repository endpoint definitively indicates that
   /// the repository has been renamed or transferred to a different owner.
   ///
-  /// Throws [RepositoryRenamedError] if a redirect is detected.
-  Future<void> checkForRepositoryRename(
+  /// Throws [RepositoryRenamedError] if a redirect is detected. Returns the
+  /// repository JSON when the request succeeds, so callers can reuse it.
+  Future<Map<String, dynamic>?> checkForRepositoryRename(
     String standardUrl,
     Map<String, dynamic> additionalSettings,
     Map<String, String> sourceConfigSettingValues,
   ) async {
     if (sourceConfigSettingValues['checkRepoRename'] != 'true') {
-      return;
+      return null;
     }
     final uri = Uri.tryParse(standardUrl);
     final host = uri?.host.toLowerCase() ?? '';
     // Guard against non-GitHub URLs
     if (host != hosts[0] && host != 'www.${hosts[0]}') {
-      return;
+      return null;
     }
     final apiUrl = await convertStandardUrlToAPIUrl(
       standardUrl,
@@ -357,16 +449,42 @@ class GitHub extends AppSource {
         try {
           newUrl = jsonDecode(res2.body)['html_url'];
         } catch (e) {
-          unawaited(
-            LogsProvider().add(
-              'Failed to parse redirect response for repo rename: ${e.toString()}',
-            ),
+          AppLogger.info(
+            'Failed to parse redirect response for repo rename: ${e.toString()}',
           );
         }
         if (newUrl != null) {
           throw RepositoryRenamedError(standardUrl, newUrl);
         }
       }
+      return null;
+    }
+    return _decodeRepoInfo(res);
+  }
+
+  static Map<String, dynamic>? _decodeRepoInfo(Response res) {
+    if (res.statusCode != 200) return null;
+    try {
+      final dynamic decoded = jsonDecode(res.body);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> _fetchRepoInfoQuietly(
+    String standardUrl,
+    Map<String, dynamic> additionalSettings,
+  ) async {
+    try {
+      final Response res = await _sourceRequestWithAuthFallback(
+        await convertStandardUrlToAPIUrl(standardUrl, additionalSettings),
+        additionalSettings,
+      );
+      return _decodeRepoInfo(res);
+    } catch (e) {
+      AppLogger.info('Failed to fetch repo info: ${e.toString()}');
+      return null;
     }
   }
 
@@ -406,22 +524,8 @@ class GitHub extends AppSource {
     return null;
   }
 
-  DateTime? _getNewestAssetDateFromRelease(dynamic rel) {
-    final allAssets = rel['assets'] as List<dynamic>?;
-    final filteredAssets = rel['filteredAssets'] as List<dynamic>?;
-    final t = (filteredAssets ?? allAssets)
-        ?.map((e) {
-          final updated = e?['updated_at'];
-          return updated is String ? DateTime.tryParse(updated) : null;
-        })
-        .where((e) => e != null)
-        .toList();
-    t?.sort((a, b) => b!.compareTo(a!));
-    if (t?.isNotEmpty == true) {
-      return t!.first;
-    }
-    return null;
-  }
+  DateTime? _getNewestAssetDateFromRelease(dynamic rel) =>
+      newestAssetDateFromRelease(rel);
 
   DateTime? _getReleaseDateFromRelease(dynamic rel, bool useAssetDate) =>
       !useAssetDate
@@ -434,50 +538,74 @@ class GitHub extends AppSource {
     bool useLatestAssetDateAsReleaseDate,
   ) {
     if (sortMethod == 'none') return;
-    releases.sort((a, b) {
-      if (a == null) {
-        return -1;
-      } else if (b == null) {
-        return 1;
-      } else {
-        final nameA = a['tag_name'] ?? a['name'];
-        final nameB = b['tag_name'] ?? b['name'];
-        final stdFormats = findStandardFormatsForVersion(
-          nameA,
-          false,
-        ).intersection(findStandardFormatsForVersion(nameB, false));
-        if (sortMethod == 'date' ||
-            (sortMethod == 'smartname-datefallback' && stdFormats.isEmpty)) {
-          final dateA = _getReleaseDateFromRelease(
-            a,
-            useLatestAssetDateAsReleaseDate,
-          );
-          final dateB = _getReleaseDateFromRelease(
-            b,
-            useLatestAssetDateAsReleaseDate,
-          );
-          // Null dates sort as oldest (matches main); DateTime(1)/DateTime(0)
-          // keep the both-null case deterministic.
-          return (dateA ?? DateTime(1)).compareTo(dateB ?? DateTime(0));
-        } else {
-          if (sortMethod != 'name' && stdFormats.isNotEmpty) {
-            final sortedFormats = stdFormats.toList()
-              ..sort((a, b) => b.length.compareTo(a.length));
-            final reg = RegExp(sortedFormats.first);
-            final matchA = reg.firstMatch(nameA);
-            final matchB = reg.firstMatch(nameB);
-            if (matchA == null || matchB == null) {
-              return compareAlphaNumeric((nameA as String), (nameB as String));
-            }
-            return compareAlphaNumeric(
-              (nameA as String).substring(matchA.start, matchA.end),
-              (nameB as String).substring(matchB.start, matchB.end),
-            );
-          } else {
-            return compareAlphaNumeric((nameA as String), (nameB as String));
-          }
-        }
+
+    // Precompute dates and (for smartname/name sorts) per-release format
+    // sets once. Memoization in findStandardFormatsForVersion already handles
+    // the per-version cache; we still precompute here so the sort comparator
+    // only performs O(1) lookups instead of O(n) per comparison.
+    final isDateOnly = sortMethod == 'date';
+    final Map<dynamic, DateTime?> dates = {};
+    final Map<dynamic, Set<String>> formats = {};
+    if (!isDateOnly) {
+      for (final r in releases) {
+        if (r == null) continue;
+        final name = (r['tag_name'] ?? r['name'])?.toString() ?? '';
+        formats[r] = findStandardFormatsForVersion(name, strict: false);
       }
+    }
+
+    releases.sort((a, b) {
+      if (a == null) return -1;
+      if (b == null) return 1;
+
+      if (isDateOnly) {
+        final dateA = dates.putIfAbsent(
+          a,
+          () => _getReleaseDateFromRelease(a, useLatestAssetDateAsReleaseDate),
+        );
+        final dateB = dates.putIfAbsent(
+          b,
+          () => _getReleaseDateFromRelease(b, useLatestAssetDateAsReleaseDate),
+        );
+        return (dateA ?? DateTime(0)).compareTo(dateB ?? DateTime(0));
+      }
+
+      final nameA = a['tag_name'] ?? a['name'];
+      final nameB = b['tag_name'] ?? b['name'];
+      final stdFormats = formats[a]!.intersection(formats[b]!);
+
+      if (sortMethod == 'smartname-datefallback' && stdFormats.isEmpty) {
+        final dateA = _getReleaseDateFromRelease(
+          a,
+          useLatestAssetDateAsReleaseDate,
+        );
+        final dateB = _getReleaseDateFromRelease(
+          b,
+          useLatestAssetDateAsReleaseDate,
+        );
+        return (dateA ?? DateTime(0)).compareTo(dateB ?? DateTime(0));
+      }
+
+      if (sortMethod != 'name' && stdFormats.isNotEmpty) {
+        final sortedFormats = stdFormats.toList()
+          ..sort((x, y) => y.length.compareTo(x.length));
+        final regCache = <String, RegExp>{};
+        final reg = regCache.putIfAbsent(
+          sortedFormats.first,
+          () => RegExp(sortedFormats.first),
+        );
+        final matchA = reg.firstMatch(nameA);
+        final matchB = reg.firstMatch(nameB);
+        if (matchA == null || matchB == null) {
+          return compareAlphaNumeric(nameA as String, nameB as String);
+        }
+        return compareAlphaNumeric(
+          (nameA as String).substring(matchA.start, matchA.end),
+          (nameB as String).substring(matchB.start, matchB.end),
+        );
+      }
+
+      return compareAlphaNumeric(nameA as String, nameB as String);
     });
   }
 
@@ -508,31 +636,61 @@ class GitHub extends AppSource {
     required String? regexNotesFilter,
     required bool includeZips,
     required bool includeTarballs,
+    required bool useLatestAssetDateAsReleaseDate,
+    required int minAgeDays,
     required Map<String, dynamic> additionalSettings,
     required Map<String, String> sourceConfigSettingValues,
   }) {
-    var prereleaseSkipped = 0;
+    var releaseSkipped = 0;
+    var userFilteredOut = 0;
+    final titleRegex = regexFilter != null ? RegExp(regexFilter) : null;
+    final notesRegex = regexNotesFilter != null
+        ? RegExp(regexNotesFilter)
+        : null;
+    final bool invertTitleFilter =
+        additionalSettings['invertReleaseTitlesFilter'] == true;
+    final bool invertNotesFilter =
+        additionalSettings['invertReleaseNotesFilter'] == true;
     for (int i = 0; i < releases.length; i++) {
-      if (!fallbackToOlderReleases && i > prereleaseSkipped) break;
-      if (!includePrereleases && releases[i]['prerelease'] == true) {
-        prereleaseSkipped++;
-        continue;
-      }
-      if (releases[i]['draft'] == true) {
+      if (!fallbackToOlderReleases && i > releaseSkipped) break;
+      if (isReleaseExcluded(
+        releases[i],
+        includePrereleases: includePrereleases,
+        includeDrafts: additionalSettings['includeDrafts'] == true,
+      )) {
+        releaseSkipped++;
         continue;
       }
       var nameToFilter = releases[i]['name'] as String?;
       if (nameToFilter == null || nameToFilter.trim().isEmpty) {
         nameToFilter = releases[i]['tag_name']?.toString() ?? '';
       }
-      if (regexFilter != null &&
-          !RegExp(regexFilter).hasMatch(nameToFilter.trim())) {
+      if (titleRegex != null &&
+          !passesRegExFilter(
+            titleRegex,
+            nameToFilter.trim(),
+            invert: invertTitleFilter,
+          )) {
+        userFilteredOut++;
         continue;
       }
-      if (regexNotesFilter != null &&
-          !RegExp(
-            regexNotesFilter,
-          ).hasMatch(((releases[i]['body'] as String?) ?? '').trim())) {
+      if (notesRegex != null &&
+          !passesRegExFilter(
+            notesRegex,
+            ((releases[i]['body'] as String?) ?? '').trim(),
+            invert: invertNotesFilter,
+          )) {
+        userFilteredOut++;
+        continue;
+      }
+      if (isReleaseTooYoung(
+        _getReleaseDateFromRelease(
+          releases[i],
+          useLatestAssetDateAsReleaseDate,
+        ),
+        minAgeDays,
+      )) {
+        releaseSkipped++;
         continue;
       }
       final allAssetsWithUrls = _findReleaseAssetUrls(
@@ -573,6 +731,7 @@ class GitHub extends AppSource {
           .toList();
 
       if (filteredApks.isEmpty && additionalSettings['trackOnly'] != true) {
+        userFilteredOut++;
         continue;
       }
       final targetRelease = releases[i];
@@ -605,6 +764,7 @@ class GitHub extends AppSource {
         );
       }
       targetRelease['allAssetUrls'] = allAssetUrls;
+      targetRelease['newerReleasesFilteredOut'] = userFilteredOut;
       return targetRelease;
     }
     return null;
@@ -617,6 +777,7 @@ class GitHub extends AppSource {
     String standardUrl,
     Map<String, dynamic> additionalSettings, {
     Function(Response)? onHttpErrorCode,
+    Future<List<dynamic>> Function(String requestUrl)? releaseListLoader,
   }) async {
     final SettingsProvider settingsProvider = SettingsProvider();
     await settingsProvider.initializeSettings();
@@ -624,11 +785,22 @@ class GitHub extends AppSource {
       additionalSettings,
       settingsProvider,
     );
-    await checkForRepositoryRename(
+    Map<String, dynamic>? repoInfo = await checkForRepositoryRename(
       standardUrl,
       additionalSettings,
       sourceConfigSettingValues,
     );
+    if (repoInfo == null &&
+        !hostChanged &&
+        resolveUpdateHealthConfig(
+          additionalSettings,
+          settingsProvider,
+        ).archivedEnabled) {
+      repoInfo = await _fetchRepoInfoQuietly(standardUrl, additionalSettings);
+    }
+    final bool? isArchived = repoInfo == null
+        ? null
+        : (repoInfo['archived'] == true || repoInfo['disabled'] == true);
     final bool includePrereleases =
         additionalSettings['includePrereleases'] == true;
     final bool fallbackToOlderReleases =
@@ -652,11 +824,12 @@ class GitHub extends AppSource {
         additionalSettings['sortMethodChoice'] ?? 'smartname-datefallback';
     final bool includeZips = additionalSettings['includeZips'] == true;
     final bool includeTarballs = additionalSettings['includeTarballs'] == true;
+    final int minAgeDays = await effectiveMinUpdateAgeDays(additionalSettings);
     dynamic latestRelease;
     if (verifyLatestTag) {
       final uri = Uri.parse(requestUrl);
       final latestUrl = uri.replace(query: null, path: '${uri.path}/latest');
-      final Response res = await sourceRequest(
+      final Response res = await _sourceRequestWithAuthFallback(
         latestUrl.toString(),
         additionalSettings,
       );
@@ -668,37 +841,52 @@ class GitHub extends AppSource {
       }
       latestRelease = jsonDecode(res.body);
     }
-    final Response res = await sourceRequest(requestUrl, additionalSettings);
-    if (res.statusCode == 200) {
-      final decoded = jsonDecode(res.body);
-      if (decoded is! List) {
+    final Response? res = releaseListLoader == null
+        ? await _sourceRequestWithAuthFallback(requestUrl, additionalSettings)
+        : null;
+    final List<dynamic> decoded;
+    if (releaseListLoader != null) {
+      decoded = await releaseListLoader(requestUrl);
+    } else if (res!.statusCode == 200) {
+      final body = jsonDecode(res.body);
+      if (body is! List) {
         throw NoReleasesError();
       }
-      var releases = decoded;
-      if (latestRelease != null) {
-        final latestTag = latestRelease['tag_name'] ?? latestRelease['name'];
-        if (releases
-            .where(
-              (element) =>
-                  (element['tag_name'] ?? element['name']) == latestTag,
-            )
-            .isEmpty) {
-          releases = [latestRelease, ...releases];
-        }
+      decoded = body;
+    } else {
+      if (onHttpErrorCode != null) {
+        onHttpErrorCode(res);
       }
+      throw getObtainiumHttpError(res);
+    }
+    var releases = decoded;
+    if (latestRelease != null) {
+      final latestTag = latestRelease['tag_name'] ?? latestRelease['name'];
+      if (releases
+          .where(
+            (element) => (element['tag_name'] ?? element['name']) == latestTag,
+          )
+          .isEmpty) {
+        releases = [latestRelease, ...releases];
+      }
+    }
 
-      if (sortMethod == 'none') {
-        releases = releases.reversed.toList();
-      } else {
-        _sortGitHubReleases(
-          releases,
-          sortMethod,
-          useLatestAssetDateAsReleaseDate,
-        );
-      }
-      _positionLatestRelease(releases, latestRelease);
+    if (sortMethod == 'none') {
       releases = releases.reversed.toList();
-      final targetRelease = _selectGitHubTargetRelease(
+    } else {
+      _sortGitHubReleases(
+        releases,
+        sortMethod,
+        useLatestAssetDateAsReleaseDate,
+      );
+    }
+    _positionLatestRelease(releases, latestRelease);
+    releases = releases.reversed.toList();
+    dynamic targetRelease;
+    // Prefer an eligible release; if none is old enough, fall back to the
+    // newest so the caller can suppress it until it ages.
+    for (final int age in minAgeDays > 0 ? [minAgeDays, 0] : [0]) {
+      targetRelease = _selectGitHubTargetRelease(
         releases: releases,
         fallbackToOlderReleases: fallbackToOlderReleases,
         includePrereleases: includePrereleases,
@@ -706,50 +894,54 @@ class GitHub extends AppSource {
         regexNotesFilter: regexNotesFilter,
         includeZips: includeZips,
         includeTarballs: includeTarballs,
+        useLatestAssetDateAsReleaseDate: useLatestAssetDateAsReleaseDate,
+        minAgeDays: age,
         additionalSettings: additionalSettings,
         sourceConfigSettingValues: sourceConfigSettingValues,
       );
-      if (targetRelease == null) {
-        throw NoReleasesError();
-      }
-      final String? version = targetRelease['version'];
-      final DateTime? releaseDate = _getReleaseDateFromRelease(
-        targetRelease,
-        useLatestAssetDateAsReleaseDate,
-      );
-      if (version == null || version.isEmpty) {
-        throw NoVersionError();
-      }
-      final changeLog = (targetRelease['body'] ?? '').toString();
-      return APKDetails(
-        version,
-        targetRelease['apkUrls'] as List<MapEntry<String, String>>,
-        getAppNames(standardUrl),
-        releaseDate: releaseDate,
-        changeLog: changeLog.isEmpty ? null : changeLog,
-        allAssetUrls:
-            targetRelease['allAssetUrls'] as List<MapEntry<String, String>>,
-      );
-    } else {
-      if (onHttpErrorCode != null) {
-        onHttpErrorCode(res);
-      }
-      throw getObtainiumHttpError(res);
+      if (targetRelease != null) break;
     }
+    if (targetRelease == null) {
+      throw NoReleasesError();
+    }
+    final String? version = targetRelease['version'];
+    final DateTime? releaseDate = _getReleaseDateFromRelease(
+      targetRelease,
+      useLatestAssetDateAsReleaseDate,
+    );
+    if (version == null || version.isEmpty) {
+      throw NoVersionError();
+    }
+    final changeLog = (targetRelease['body'] ?? '').toString();
+    return APKDetails(
+      version,
+      targetRelease['apkUrls'] as List<MapEntry<String, String>>,
+      getAppNames(standardUrl),
+      releaseDate: releaseDate,
+      changeLog: changeLog.isEmpty ? null : changeLog,
+      releaseUrl: targetRelease['html_url'] as String?,
+      allAssetUrls:
+          targetRelease['allAssetUrls'] as List<MapEntry<String, String>>,
+      isArchived: isArchived,
+      newerReleasesFilteredOut:
+          targetRelease['newerReleasesFilteredOut'] as int?,
+    );
   }
 
   Future<APKDetails> fetchReleaseDetailsWithTagFallback(
     String standardUrl,
     Map<String, dynamic> additionalSettings,
     Future<String> Function(bool) reqUrlGenerator,
-    dynamic Function(Response)? onHttpErrorCode,
-  ) async {
+    dynamic Function(Response)? onHttpErrorCode, {
+    Future<List<dynamic>> Function(String requestUrl)? releaseListLoader,
+  }) async {
     try {
       return await _fetchReleaseDetails(
         await reqUrlGenerator(false),
         standardUrl,
         additionalSettings,
         onHttpErrorCode: onHttpErrorCode,
+        releaseListLoader: releaseListLoader,
       );
     } catch (err) {
       if (err is NoReleasesError && additionalSettings['trackOnly'] == true) {
@@ -758,6 +950,7 @@ class GitHub extends AppSource {
           standardUrl,
           additionalSettings,
           onHttpErrorCode: onHttpErrorCode,
+          releaseListLoader: releaseListLoader,
         );
       } else {
         rethrowOrWrapError(err);
@@ -778,7 +971,7 @@ class GitHub extends AppSource {
           return '${await convertStandardUrlToAPIUrl(standardUrl, additionalSettings)}/${useTagUrl ? 'tags' : 'releases'}?per_page=100';
         },
         (Response res) {
-          rateLimitErrorCheck(res);
+          githubErrorCheck(res);
         },
       );
     } catch (e) {
@@ -801,8 +994,9 @@ class GitHub extends AppSource {
     String rootProp, {
     Function(Response)? onHttpErrorCode,
     Map<String, dynamic> querySettings = const {},
+    Map<String, dynamic> additionalSettings = const {},
   }) async {
-    final Response res = await sourceRequest(requestUrl, {});
+    final Response res = await sourceRequest(requestUrl, additionalSettings);
     if (res.statusCode == 200) {
       final int minStarCount =
           int.tryParse(querySettings['minStarCount']?.toString() ?? '') ?? 0;
@@ -852,7 +1046,7 @@ class GitHub extends AppSource {
       '${await getAPIHost({})}/search/repositories?q=${Uri.encodeQueryComponent(query)}&per_page=100',
       'items',
       onHttpErrorCode: (Response res) {
-        rateLimitErrorCheck(res);
+        githubErrorCheck(res);
       },
       querySettings: querySettings,
     );
@@ -872,12 +1066,34 @@ class GitHub extends AppSource {
       final now = DateTime.now();
       final resetEpochSeconds =
           int.tryParse(res.headers['x-ratelimit-reset'] ?? '') ??
-          now.millisecondsSinceEpoch ~/ 1000 + 3600;
+          now.millisecondsSinceEpoch ~/ 1000 + _fallbackCacheSeconds;
       final nowSeconds = now.millisecondsSinceEpoch ~/ 1000;
       final remainingMinutes = ((resetEpochSeconds - nowSeconds) / 60)
           .ceil()
           .clamp(0, 9999);
       throw RateLimitError(remainingMinutes);
+    }
+  }
+
+  /// Throws the actual GitHub error for failed API responses: rate limits
+  /// (when the headers say so) and auth problems (e.g. a token that is not
+  /// authorized for this repository), which the generic handler would
+  /// otherwise mislabel as a rate limit (see #3211).
+  void githubErrorCheck(Response res) {
+    rateLimitErrorCheck(res);
+    if (res.statusCode == 401 || res.statusCode == 403) {
+      String? message;
+      try {
+        message = (jsonDecode(res.body)['message'] as String?)?.trim();
+      } catch (_) {
+        // Not a JSON error body; fall through to the generic handler.
+        message = null;
+      }
+      if (message != null &&
+          message.isNotEmpty &&
+          !message.toLowerCase().contains('rate limit')) {
+        throw ObtainiumError(message);
+      }
     }
   }
 }

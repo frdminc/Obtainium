@@ -1,20 +1,23 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:easy_localization/easy_localization.dart';
-import 'package:flutter/material.dart';
+import 'package:easy_localization/easy_localization.dart' hide TextDirection;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
+import 'package:obtainium/app_sources/github.dart';
 import 'package:obtainium/components/generated_form_renderer.dart';
 import 'package:obtainium/main.dart';
-import 'package:obtainium/pages/app.dart';
 import 'package:obtainium/theme.dart';
 import 'package:obtainium/components/ui_widgets.dart';
 import 'package:obtainium/providers/apps_provider.dart';
+import 'package:obtainium/utils/format_utils.dart';
 import 'package:obtainium/providers/notifications_provider.dart';
 import 'package:obtainium/providers/settings_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/utils/update_health.dart';
+import 'package:obtainium/utils/nav_helper.dart';
 // AppsFilter and AppListBuilder are defined below in this file.
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher_string.dart';
@@ -22,6 +25,25 @@ import 'package:url_launcher/url_launcher_string.dart';
 final RegExp _changelogUrlRegEx = RegExp(
   '(http|ftp|https)://([\\w_-]+(?:(?:\\.[\\w_-]+)+))([\\w.,@?^=%&:/~+#-]*[\\w@?^=%&/~+#-])?',
 );
+
+String resolveChangeLogLink(App app, AppSource appSource, String href) {
+  if (href.startsWith('http://') || href.startsWith('https://')) return href;
+  final release = appSource is GitHub
+      ? Uri.tryParse(app.releaseUrl ?? '')
+      : null;
+  final link = Uri.tryParse(href);
+  if (release != null &&
+      release.path.contains('/releases/tag/') &&
+      link != null &&
+      !link.hasScheme) {
+    if (link.hasAuthority || link.path.isEmpty || link.path.startsWith('/')) {
+      return release.resolveUri(link).toString();
+    }
+    return '${release.toString().replaceFirst('/releases/tag/', '/blob/')}'
+        '${Uri(path: '/').resolveUri(link)}';
+  }
+  return '${Uri.parse(app.url).origin}/$href';
+}
 
 void showChangeLogDialog(
   BuildContext context,
@@ -49,32 +71,32 @@ void showChangeLogDialog(
               ? const SizedBox(height: 16)
               : const SizedBox.shrink(),
           appSource.changeLogIfAnyIsMarkDown
-              ? MarkdownBody(
-                  styleSheet: MarkdownStyleSheet(
-                    blockquoteDecoration: BoxDecoration(
-                      color: Theme.of(context).cardColor,
+              ? LegacyMaterialBridge(
+                  child: MarkdownBody(
+                    styleSheet: MarkdownStyleSheet(
+                      blockquoteDecoration: BoxDecoration(
+                        color: Theme.of(context).cardColor,
+                      ),
                     ),
-                  ),
-                  data: changeLog,
-                  onTapLink: (text, href, title) {
-                    if (href != null) {
-                      unawaited(
-                        launchUrlString(
-                          href.startsWith('http://') ||
-                                  href.startsWith('https://')
-                              ? href
-                              : '${Uri.parse(app.url).origin}/$href',
-                          mode: LaunchMode.externalApplication,
-                        ),
-                      );
-                    }
-                  },
-                  extensionSet: md.ExtensionSet(
-                    md.ExtensionSet.gitHubFlavored.blockSyntaxes,
-                    [
-                      md.EmojiSyntax(),
-                      ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
-                    ],
+                    data: changeLog,
+                    softLineBreak: true,
+                    onTapLink: (text, href, title) {
+                      if (href != null) {
+                        unawaited(
+                          launchUrlString(
+                            resolveChangeLogLink(app, appSource, href),
+                            mode: LaunchMode.externalApplication,
+                          ),
+                        );
+                      }
+                    },
+                    extensionSet: md.ExtensionSet(
+                      md.ExtensionSet.gitHubFlavored.blockSyntaxes,
+                      [
+                        md.EmojiSyntax(),
+                        ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
+                      ],
+                    ),
                   ),
                 )
               : Text(changeLog),
@@ -96,12 +118,17 @@ VoidCallback? getChangeLogFn(BuildContext context, App app) {
     changesUrl = trimmedChangeLog;
     changeLog = null;
   }
-  if (changeLog == null && changesUrl == null) return null;
+  if (changeLog == null &&
+      changesUrl == null &&
+      (app.releaseUrl == null || app.releaseUrl!.isEmpty)) {
+    return null;
+  }
   return () {
     final appSource = SourceProvider().getSource(
       app.url,
       overrideSource: app.overrideSource,
     );
+    changesUrl ??= app.releaseUrl;
     changesUrl ??= appSource.changeLogPageFromStandardUrl(app.url);
     if (changeLog != null) {
       showChangeLogDialog(context, app, changesUrl, appSource, changeLog);
@@ -117,12 +144,14 @@ class AppIconWidget extends StatefulWidget {
   final String appId;
   final bool installed;
   final AppsProvider appsProvider;
+  final double size;
 
   const AppIconWidget({
     super.key,
     required this.appId,
     required this.installed,
     required this.appsProvider,
+    this.size = 44,
   });
 
   @override
@@ -131,20 +160,19 @@ class AppIconWidget extends StatefulWidget {
 
 class _AppIconWidgetState extends State<AppIconWidget> {
   late Future<void> _iconFuture;
-  String? _lastAppId;
 
   @override
   void initState() {
     super.initState();
-    _lastAppId = widget.appId;
     _iconFuture = widget.appsProvider.updateAppIcon(widget.appId);
   }
 
   @override
   void didUpdateWidget(AppIconWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.appId != _lastAppId) {
-      _lastAppId = widget.appId;
+    if (widget.appId != oldWidget.appId ||
+        widget.appsProvider.apps[widget.appId]?.icon !=
+            widget.appsProvider.apps[oldWidget.appId]?.icon) {
       _iconFuture = widget.appsProvider.updateAppIcon(widget.appId);
     }
   }
@@ -152,49 +180,69 @@ class _AppIconWidgetState extends State<AppIconWidget> {
   @override
   Widget build(BuildContext context) {
     final name = widget.appsProvider.apps[widget.appId]?.name ?? '';
-    return Semantics(
-      label: name,
-      button: true,
+    final labelName = name.isEmpty ? tr('app') : name;
+    void openDetails() {
+      NavHelper.pushAppPage(
+        context,
+        widget.appId,
+        showOppositeOfPreferredView: true,
+      );
+    }
+
+    return AppIconAction(
+      semanticLabel: widget.installed
+          ? tr('openApp', args: [labelName])
+          : labelName,
+      enabled: widget.installed,
       onTap: widget.installed
           ? () => packageManager.openApp(widget.appId)
           : null,
-      onLongPress: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) =>
-                AppPage(appId: widget.appId, showOppositeOfPreferredView: true),
-          ),
-        );
-      },
-      child: InkWell(
-        child: FutureBuilder(
-          future: _iconFuture,
-          builder: (ctx, val) => AppIcon(
-            bytes: widget.appsProvider.apps[widget.appId]?.icon,
-            size: 44,
-            dimmed: !widget.installed,
-          ),
+      onLongPress: openDetails,
+      child: FutureBuilder(
+        future: _iconFuture,
+        builder: (ctx, val) => AppIcon(
+          bytes: widget.appsProvider.apps[widget.appId]?.icon,
+          size: widget.size,
+          dimmed: !widget.installed,
         ),
-        onDoubleTap: () {
-          if (widget.installed) {
-            packageManager.openApp(widget.appId);
-          }
-        },
-        onLongPress: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => AppPage(
-                appId: widget.appId,
-                showOppositeOfPreferredView: true,
-              ),
-            ),
-          );
-        },
       ),
     );
   }
+}
+
+/// Card-wrapped app row used by the main apps list, reused by other lists of
+/// apps (e.g. Update health) so their spacing matches.
+class AppListRowCard extends StatelessWidget {
+  final Widget child;
+
+  const AppListRowCard({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: AppPaddings.listOuter,
+      child: Card(clipBehavior: Clip.antiAlias, child: child),
+    );
+  }
+}
+
+/// Density-dependent [ListTile] metrics of app rows, derived from the user's
+/// app-list density setting. Shared so other app lists match the main one.
+class AppTileMetrics {
+  final AppListDensity density;
+
+  const AppTileMetrics(this.density);
+
+  bool get isCompact => density == AppListDensity.compact;
+  bool get isDense => density == AppListDensity.dense;
+  bool get isStandard => density == AppListDensity.standard;
+
+  VisualDensity? get visualDensity =>
+      isStandard ? null : const VisualDensity(horizontal: -4, vertical: -4);
+
+  double get minVerticalPadding => isDense ? 0 : (isCompact ? 2 : 4);
+
+  double get iconSize => isCompact ? 36 : 44;
 }
 
 class AppListTile extends StatelessWidget {
@@ -208,6 +256,10 @@ class AppListTile extends StatelessWidget {
   final bool autofocus;
   final VoidCallback onTap;
   final VoidCallback onToggleSelected;
+
+  /// On TV, the row checkbox is only shown while the list is in selection
+  /// mode. Outside of it, tapping the tile opens the app instead.
+  final bool selectionMode;
 
   /// Shape for the tile's selection/pinned highlight, so it matches the
   /// enclosing card's (or group segment's) corners. Falls back to the theme.
@@ -223,6 +275,7 @@ class AppListTile extends StatelessWidget {
     required this.autofocus,
     required this.onTap,
     required this.onToggleSelected,
+    this.selectionMode = false,
     this.borderRadius,
   });
 
@@ -265,28 +318,11 @@ class AppListTile extends StatelessWidget {
         disabledForegroundColor: cs.onSurface.withValues(alpha: 0.38),
         visualDensity: VisualDensity.compact,
         shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(AppRadii.medium),
         ),
       ),
       icon: Icon(trackOnly ? Icons.check_rounded : Icons.download_rounded),
     );
-  }
-
-  String _versionText() {
-    final installed = _app.installedVersion;
-    final latest = _app.latestVersion;
-    if (installed != null && installed != latest) {
-      return '$installed → $latest';
-    }
-    return installed ?? tr('notInstalled');
-  }
-
-  String _changesLabel(bool hasChangeLogFn) {
-    return _app.releaseDate == null
-        ? hasChangeLogFn
-              ? tr('changes')
-              : ''
-        : DateFormat('yyyy-MM-dd').format(_app.releaseDate!.toLocal());
   }
 
   Widget _authorText() {
@@ -309,7 +345,7 @@ class AppListTile extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.info_outline, color: infoColor, size: 14),
+          Icon(Icons.info_outline, color: infoColor, size: AppIconSizes.small),
           const SizedBox(width: 4),
           Flexible(
             child: Text(
@@ -331,64 +367,50 @@ class AppListTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final showChangesFn = getChangeLogFn(context, _app);
-    final hasUpdate =
-        _app.installedVersion != null &&
-        _app.installedVersion != _app.latestVersion;
-    final updateColor = hasUpdate
-        ? Theme.of(context).colorScheme.primary
-        : Theme.of(context).colorScheme.onSurfaceVariant;
+    final hasUpdate = !_app.disabled && isAppUpdateable(_app, settingsProvider);
+    final isTV = settingsProvider.isTV;
+    final updateHealthConfig = resolveUpdateHealthConfig(
+      _app.additionalSettings,
+      settingsProvider,
+    );
+    final updateHealthReasons = settingsProvider.showUpdateHealthIndicator
+        ? evaluateUpdateHealthReasons(_app, updateHealthConfig)
+        : const <UpdateHealthReason>[];
+    final showUpdateHealthIndicator =
+        updateHealthReasons.isNotEmpty &&
+        !_app.disabled &&
+        !_app.hasPendingRepoRename &&
+        !isUpdateHealthIgnored(_app);
     final Widget trailingRow = LayoutBuilder(
       builder: (context, constraints) => Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          if (hasUpdate) ...[_updateButton(context), const SizedBox(width: 8)],
-          HighlightableButton(
-            highlight: settingsProvider.highlightTouchTargets,
-            onPressed: showChangesFn,
-            label: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      constraints: BoxConstraints(
-                        maxWidth: math.min(constraints.maxWidth / 3, 200),
-                      ),
-                      child: Text(
-                        _versionText(),
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.end,
-                        style: isVersionPseudo(_app)
-                            ? TextStyle(
-                                fontStyle: FontStyle.italic,
-                                color: updateColor,
-                              )
-                            : TextStyle(color: updateColor),
-                      ),
-                    ),
-                  ],
-                ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _changesLabel(showChangesFn != null),
-                      style: TextStyle(
-                        fontStyle: FontStyle.italic,
-                        color: updateColor,
-                        decoration: showChangesFn == null
-                            ? TextDecoration.none
-                            : TextDecoration.underline,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+          if (hasUpdate) ...[
+            // On TV, keep the tile a single focus stop: updating is available
+            // from the detail pane and the list's update banner.
+            if (isTV)
+              ExcludeFocus(child: _updateButton(context))
+            else
+              _updateButton(context),
+            const SizedBox(width: AppSpacings.elementGap),
+          ],
+          if (isTV)
+            ExcludeFocus(
+              child: _VersionLabel(
+                appInMemory: appInMemory,
+                settingsProvider: settingsProvider,
+                maxWidth: math.min(constraints.maxWidth / 3, 200),
+                showChangesFn: showChangesFn,
+              ),
+            )
+          else
+            _VersionLabel(
+              appInMemory: appInMemory,
+              settingsProvider: settingsProvider,
+              maxWidth: math.min(constraints.maxWidth / 3, 200),
+              showChangesFn: showChangesFn,
             ),
-          ),
         ],
       ),
     );
@@ -398,20 +420,15 @@ class AppListTile extends StatelessWidget {
     final transparent = Colors.transparent.toARGB32();
     final categories = _app.categories;
     final List<double> stops = [
-      if (categories.length > 1)
-        ...categories.asMap().entries.map(
-          (e) => ((e.key / (categories.length - 1)).clamp(0.0, 1.0)),
-        )
-      else if (categories.length == 1)
-        0.9999,
-      1,
+      if (categories.isNotEmpty)
+        ...List.generate(categories.length, (i) => i / categories.length),
+      1.0,
     ];
     final appId = _app.id;
     final installed = _app.installedVersion;
-    final latest = _app.latestVersion;
     final trackOnly = _app.settings.getBool('trackOnly');
     final canInstall = installed == null && !trackOnly;
-    final canUpdate = installed != null && installed != latest && !trackOnly;
+    final canUpdate = hasUpdate && !trackOnly;
     final cs = Theme.of(context).colorScheme;
 
     final swipeBackground = canInstall
@@ -423,7 +440,7 @@ class AppListTile extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(Icons.install_mobile, color: cs.onPrimaryContainer),
-                const SizedBox(width: 8),
+                const SizedBox(width: AppSpacings.elementGap),
                 Text(
                   tr('install'),
                   style: TextStyle(color: cs.onPrimaryContainer),
@@ -443,7 +460,7 @@ class AppListTile extends StatelessWidget {
                   Icons.system_update_alt_rounded,
                   color: cs.onPrimaryContainer,
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: AppSpacings.elementGap),
                 Text(
                   tr('update'),
                   style: TextStyle(color: cs.onPrimaryContainer),
@@ -453,132 +470,206 @@ class AppListTile extends StatelessWidget {
           )
         : null;
 
-    final tileChild = Semantics(
-      customSemanticsActions: <CustomSemanticsAction, VoidCallback>{
-        if (canInstall || canUpdate)
-          CustomSemanticsAction(
-            label: canUpdate ? tr('update') : tr('install'),
-          ): () {
-            if (!appsProvider.areDownloadsRunning()) {
-              appsProvider.downloadAndInstallLatestApps([
-                appId,
-              ], appNavigatorKey.currentContext);
-            }
-          },
-        CustomSemanticsAction(label: tr('remove')): () {
-          appsProvider.removeAppsWithModal(context, [_app]);
-        },
-      },
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: categories.isEmpty
-              ? null
-              : LinearGradient(
-                  stops: stops,
-                  begin: const Alignment(-1, 0),
-                  end: const Alignment(-0.97, 0),
-                  colors: [
-                    ...categories.map(
-                      (e) => Color(
-                        settingsProvider.categories[e] ?? transparent,
-                      ).withAlpha(255),
-                    ),
-                    Color(transparent),
-                  ],
-                ),
-        ),
-        child: ListTile(
-          autofocus: autofocus,
-          shape: borderRadius != null
-              ? RoundedSuperellipseBorder(borderRadius: borderRadius!)
-              : null,
-          tileColor: _app.pinned
-              ? Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.06)
-              : Colors.transparent,
-          selectedTileColor: Theme.of(
-            context,
-          ).colorScheme.primary.withValues(alpha: _app.pinned ? 0.2 : 0.1),
-          selected: multiSelected || detailSelected,
-          onLongPress: onToggleSelected,
-          leading: (settingsProvider.isTV)
-              ? Checkbox(
-                  value: multiSelected,
-                  onChanged: (_) {
-                    onToggleSelected();
-                  },
-                )
-              : AppIconWidget(
-                  appId: _app.id,
-                  installed: appInMemory.installedInfo != null,
-                  appsProvider: appsProvider,
-                ),
-          title: Text(
-            maxLines: 1,
-            appInMemory.name,
-            style: TextStyle(
-              overflow: TextOverflow.ellipsis,
-              fontWeight: _app.pinned ? FontWeight.bold : FontWeight.normal,
-            ),
-          ),
-          subtitle: _app.hasPendingRepoRename
-              ? Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [_authorText(), _repoMovedRow(context)],
-                )
-              : _authorText(),
-          trailing: appInMemory.downloadProgress != null
-              ? DownloadProgressTrailing(
-                  progress: appInMemory.downloadProgress!,
-                  receivedBytes: appInMemory.downloadReceivedBytes,
-                  totalBytes: appInMemory.downloadTotalBytes,
-                )
-              : trailingRow,
-          onTap: onTap,
-        ),
-      ),
-    );
-
+    // TODO: Consider using the `child` parameter of ValueListenableBuilder
+    // to cache the built widget tree and avoid rebuilds when only the
+    // downloadProgress changes.
     return ValueListenableBuilder<double?>(
       valueListenable: appInMemory.downloadProgressNotifier,
-      builder: (context, downloadProgress, child) =>
-          disableSwipe || downloadProgress != null
-          ? tileChild
-          : Dismissible(
-              key: ValueKey(appId),
-              direction: DismissDirection.horizontal,
-              background: swipeBackground ?? const SizedBox.shrink(),
-              secondaryBackground: Container(
-                color: cs.errorContainer,
-                alignment: Alignment.centerRight,
-                padding: const EdgeInsets.only(right: 24),
-                child: Icon(Icons.delete_outline, color: cs.onErrorContainer),
-              ),
-              confirmDismiss: (direction) async {
-                if (direction == DismissDirection.startToEnd) {
-                  if ((canInstall || canUpdate) &&
-                      !appsProvider.areDownloadsRunning()) {
-                    settingsProvider.heavyImpact();
-                    unawaited(
-                      appsProvider
-                          .downloadAndInstallLatestApps([
-                            appId,
-                          ], appNavigatorKey.currentContext)
-                          .catchError((e) {
-                            if (context.mounted) showError(e, context);
-                            return <String>[];
-                          }),
-                    );
-                  }
-                  return false;
-                } else {
-                  settingsProvider.lightImpact();
-                  return appsProvider.removeAppsWithModal(context, [_app]);
+      builder: (context, downloadProgress, child) {
+        final tileChild = Semantics(
+          customSemanticsActions: <CustomSemanticsAction, VoidCallback>{
+            if (canInstall || canUpdate)
+              CustomSemanticsAction(
+                label: canUpdate ? tr('update') : tr('install'),
+              ): () {
+                if (!appsProvider.areDownloadsRunning()) {
+                  appsProvider.downloadAndInstallLatestApps([
+                    appId,
+                  ], appNavigatorKey.currentContext);
                 }
               },
-              onDismissed: (direction) {},
-              child: tileChild,
+            CustomSemanticsAction(label: tr('remove')): () {
+              appsProvider.removeAppsWithModal(context, [_app]);
+            },
+          },
+          child: Container(
+            decoration: BoxDecoration(
+              gradient: categories.isEmpty
+                  ? null
+                  : LinearGradient(
+                      stops: stops,
+                      begin: const Alignment(-1, 0),
+                      end: const Alignment(-0.97, 0),
+                      colors: [
+                        ...categories.map(
+                          (e) => Color(
+                            settingsProvider.categories[e] ?? transparent,
+                          ).withAlpha(255),
+                        ),
+                        Color(transparent),
+                      ],
+                    ),
             ),
+            child: () {
+              final metrics = AppTileMetrics(settingsProvider.appListDensity);
+              final tileShape = borderRadius != null
+                  ? RoundedSuperellipseBorder(borderRadius: borderRadius!)
+                  : Theme.of(context).listTileTheme.shape;
+              final tile = ListTile(
+                autofocus: autofocus,
+                shape: tileShape,
+                tileColor: _app.pinned
+                    ? Theme.of(
+                        context,
+                      ).colorScheme.onSurface.withValues(alpha: 0.10)
+                    : Colors.transparent,
+                selectedTileColor: Theme.of(context).colorScheme.primary
+                    .withValues(alpha: _app.pinned ? 0.2 : 0.1),
+                selected: multiSelected || detailSelected,
+                visualDensity: metrics.visualDensity,
+                minVerticalPadding: metrics.minVerticalPadding,
+                dense: metrics.isDense,
+                leading: metrics.isDense
+                    ? null
+                    : () {
+                        final icon = AppIconWidget(
+                          appId: _app.id,
+                          installed: appInMemory.installedInfo != null,
+                          appsProvider: appsProvider,
+                          size: metrics.iconSize,
+                        );
+                        // Keep TV rows a single focus stop: the icon's own
+                        // InkWell must not become a separate focus target.
+                        return isTV ? ExcludeFocus(child: icon) : icon;
+                      }(),
+                onLongPress: () {
+                  settingsProvider.selectionClick();
+                  onToggleSelected();
+                },
+                title: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        maxLines: 1,
+                        appInMemory.name,
+                        style: TextStyle(
+                          overflow: TextOverflow.ellipsis,
+                          fontWeight: _app.pinned
+                              ? FontWeight.bold
+                              : FontWeight.normal,
+                        ),
+                      ),
+                    ),
+                    if (showUpdateHealthIndicator)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: Tooltip(
+                          message: updateHealthReasons
+                              .map(
+                                (r) => updateHealthReasonLabel(
+                                  r,
+                                  _app,
+                                  updateHealthConfig,
+                                ),
+                              )
+                              .join('\n'),
+                          child: Icon(
+                            Icons.warning_amber_rounded,
+                            size: AppIconSizes.small,
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                subtitle: metrics.isDense
+                    ? null
+                    : _app.hasPendingRepoRename
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [_authorText(), _repoMovedRow(context)],
+                      )
+                    : _authorText(),
+                trailing: downloadProgress != null
+                    ? DownloadProgressTrailing(
+                        progress: downloadProgress,
+                        receivedBytes: appInMemory.downloadReceivedBytes,
+                        totalBytes: appInMemory.downloadTotalBytes,
+                        onCancel: downloadProgress >= 0
+                            ? () => appsProvider.cancelDownload(appId)
+                            : null,
+                      )
+                    : trailingRow,
+                onTap: onTap,
+              );
+              final tileChild = _app.disabled
+                  ? Opacity(opacity: 0.5, child: tile)
+                  : tile;
+              if (settingsProvider.isTV) {
+                return TvFocusRing(
+                  borderRadius:
+                      borderRadius?.topLeft.x ?? connectedTileBigRadius,
+                  shape: tileShape,
+                  child: Row(
+                    children: [
+                      if (selectionMode)
+                        ExcludeFocus(
+                          child: Checkbox(
+                            value: multiSelected,
+                            onChanged: (_) {
+                              settingsProvider.selectionClick();
+                              onToggleSelected();
+                            },
+                          ),
+                        ),
+                      Expanded(child: tileChild),
+                    ],
+                  ),
+                );
+              }
+              return tileChild;
+            }(),
+          ),
+        );
+
+        return disableSwipe || downloadProgress != null
+            ? tileChild
+            : Dismissible(
+                key: ValueKey(appId),
+                direction: DismissDirection.horizontal,
+                background: swipeBackground ?? const SizedBox.shrink(),
+                secondaryBackground: Container(
+                  color: cs.errorContainer,
+                  alignment: Alignment.centerRight,
+                  padding: const EdgeInsets.only(right: 24),
+                  child: Icon(Icons.delete_outline, color: cs.onErrorContainer),
+                ),
+                confirmDismiss: (direction) async {
+                  if (direction == DismissDirection.startToEnd) {
+                    if ((canInstall || canUpdate) &&
+                        !appsProvider.areDownloadsRunning()) {
+                      settingsProvider.heavyImpact();
+                      unawaited(
+                        appsProvider
+                            .downloadAndInstallLatestApps([
+                              appId,
+                            ], appNavigatorKey.currentContext)
+                            .catchError((e) {
+                              if (context.mounted) showError(e, context);
+                              return <String>[];
+                            }),
+                      );
+                    }
+                    return false;
+                  } else {
+                    settingsProvider.lightImpact();
+                    return appsProvider.removeAppsWithModal(context, [_app]);
+                  }
+                },
+                child: tileChild,
+              );
+      },
     );
   }
 }
@@ -618,7 +709,7 @@ class DownloadProgressTrailing extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(AppRadii.xs),
                   child: LinearProgressIndicator(
                     value: installing ? null : progress / 100,
                   ),
@@ -650,9 +741,6 @@ class DownloadProgressTrailing extends StatelessWidget {
   }
 }
 
-String capitalizeFirst(String s) =>
-    s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
-
 /// A collapsible section header + its app tiles, used when the list is grouped
 /// (by category or source). [title] is the already-resolved display label.
 class AppListGroupSection extends StatelessWidget {
@@ -682,44 +770,56 @@ class AppListGroupSection extends StatelessWidget {
       isFirst: i == 0,
       isLast: i == segmentCount - 1,
       color: color,
-      padding: null,
       child: child,
     );
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      padding: AppPaddings.listOuter,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         // Small gaps so entries read as distinct positional tiles, matching the
         // connected-tile look used for settings.
-        spacing: 3,
+        spacing: AppSpacings.connectedGap,
         children: [
           segment(
             0,
             colorScheme.surfaceContainerHigh,
-            InkWell(
-              onTap: onToggle,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
+            Semantics(
+              button: true,
+              expanded: expanded,
+              label: title,
+              child: TvFocusRing(
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: positionalTileRadius(
+                    isFirst: true,
+                    isLast: segmentCount == 1,
+                  ),
                 ),
-                child: Row(
-                  children: [
-                    AnimatedRotation(
-                      turns: expanded ? 0.25 : 0,
-                      duration: ExpressiveMotion.short,
-                      child: const Icon(Icons.chevron_right_rounded),
+                child: InkWell(
+                  onTap: onToggle,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: const TextStyle(fontWeight: FontWeight.bold),
-                      ),
+                    child: Row(
+                      children: [
+                        AnimatedRotation(
+                          turns: expanded ? 0.25 : 0,
+                          duration: ExpressiveMotion.short,
+                          child: const Icon(Icons.chevron_right_rounded),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            title,
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        Text(appCount.toString()),
+                      ],
                     ),
-                    Text(appCount.toString()),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -783,7 +883,11 @@ class AppsFilter {
 }
 
 class AppListBuilder {
-  static List<AppInMemory> filter(List<AppInMemory> apps, AppsFilter filter) {
+  static List<AppInMemory> filter(
+    List<AppInMemory> apps,
+    AppsFilter filter,
+    SettingsProvider settingsProvider,
+  ) {
     final nameTokens = filter.nameFilter.isNotEmpty
         ? filter.nameFilter
               .split(' ')
@@ -799,6 +903,12 @@ class AppListBuilder {
 
     return apps.where((app) {
       if (app.app.installedVersion == app.app.latestVersion &&
+          !(filter.includeUptodate)) {
+        return false;
+      }
+      if (app.app.installedVersion != null &&
+          app.app.installedVersion != app.app.latestVersion &&
+          !isAppUpdateable(app.app, settingsProvider) &&
           !(filter.includeUptodate)) {
         return false;
       }
@@ -849,28 +959,52 @@ class AppListBuilder {
 
     final isDesc = sortOrder == SortOrderSettings.descending;
     if (sortColumn == SortColumnSettings.releaseDate) {
-      final entries = apps.map((a) => MapEntry(a.app.releaseDate, a)).toList()
-        ..sort((a, b) {
-          final aDate = a.key;
-          final bDate = b.key;
-          if (aDate == null && bDate == null) return 0;
-          if (aDate == null) return 1;
-          if (bDate == null) return -1;
-          return isDesc ? bDate.compareTo(aDate) : aDate.compareTo(bDate);
-        });
-      apps = entries.map((e) => e.value).toList();
+      // Carry the original index so equal keys keep a stable order (Dart's
+      // List.sort is not stable), instead of swapping places between rebuilds.
+      final entries =
+          apps
+              .asMap()
+              .entries
+              .map(
+                (e) =>
+                    MapEntry(e.key, MapEntry(e.value.app.releaseDate, e.value)),
+              )
+              .toList()
+            ..sort((a, b) {
+              final aDate = a.value.key;
+              final bDate = b.value.key;
+              int cmp;
+              if (aDate == null && bDate == null) {
+                cmp = 0;
+              } else if (aDate == null) {
+                cmp = 1;
+              } else if (bDate == null) {
+                cmp = -1;
+              } else {
+                cmp = isDesc ? bDate.compareTo(aDate) : aDate.compareTo(bDate);
+              }
+              return cmp != 0 ? cmp : a.key.compareTo(b.key);
+            });
+      apps = entries.map((e) => e.value.value).toList();
     } else {
       String keyFn(AppInMemory a) => switch (sortColumn) {
         SortColumnSettings.authorName => (a.author + a.name).toLowerCase(),
         SortColumnSettings.nameAuthor => (a.name + a.author).toLowerCase(),
         _ => '',
       };
-      final entries = apps.map((a) => MapEntry(keyFn(a), a)).toList()
-        ..sort((a, b) => a.key.compareTo(b.key));
-      apps = entries.map((e) => e.value).toList();
-      if (isDesc) {
-        apps = apps.reversed.toList();
-      }
+      final entries =
+          apps
+              .asMap()
+              .entries
+              .map((e) => MapEntry(e.key, MapEntry(keyFn(e.value), e.value)))
+              .toList()
+            ..sort((a, b) {
+              final cmp = isDesc
+                  ? b.value.key.compareTo(a.value.key)
+                  : a.value.key.compareTo(b.value.key);
+              return cmp != 0 ? cmp : a.key.compareTo(b.key);
+            });
+      apps = entries.map((e) => e.value.value).toList();
     }
     return apps;
   }
@@ -908,8 +1042,11 @@ class AppListBuilder {
     final tempRenamed = <AppInMemory>[];
     final tempPinned = <AppInMemory>[];
     final tempNotPinned = <AppInMemory>[];
+    final tempDisabled = <AppInMemory>[];
     for (var a in apps) {
-      if (a.app.hasPendingRepoRename) {
+      if (a.app.disabled) {
+        tempDisabled.add(a);
+      } else if (a.app.hasPendingRepoRename) {
         tempRenamed.add(a);
       } else if (a.app.pinned) {
         tempPinned.add(a);
@@ -917,8 +1054,142 @@ class AppListBuilder {
         tempNotPinned.add(a);
       }
     }
-    apps = [...tempRenamed, ...tempPinned, ...tempNotPinned];
+    apps = [...tempRenamed, ...tempPinned, ...tempNotPinned, ...tempDisabled];
 
     return apps;
+  }
+}
+
+class _VersionLabel extends StatelessWidget {
+  static final DateFormat _dateFmt = DateFormat('yyyy-MM-dd');
+  final AppInMemory appInMemory;
+  final SettingsProvider settingsProvider;
+  final double maxWidth;
+  final VoidCallback? showChangesFn;
+
+  const _VersionLabel({
+    required this.appInMemory,
+    required this.settingsProvider,
+    required this.maxWidth,
+    required this.showChangesFn,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final app = appInMemory.app;
+    final hasUpdate = !app.disabled && isAppUpdateable(app, settingsProvider);
+    final updateColor = hasUpdate
+        ? Theme.of(context).colorScheme.primary
+        : Theme.of(context).colorScheme.onSurfaceVariant;
+    final highlight = settingsProvider.highlightTouchTargets;
+    final isDense = settingsProvider.appListDensity == AppListDensity.dense;
+
+    Widget content = Padding(
+      padding: isDense
+          ? const EdgeInsets.symmetric(horizontal: 4)
+          : const EdgeInsets.all(4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Container(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: DefaultTextStyle.merge(
+              style: TextStyle(fontSize: isDense ? 11 : 14),
+              child: Directionality(
+                // The "old → new" version transition uses an LTR-only arrow
+                // glyph; under an RTL Directionality it gets bidi-mirrored
+                // and reordered, making it look like a downgrade. Force LTR
+                // so it always reads in the intended direction.
+                textDirection: isVersionUpdate(app)
+                    ? TextDirection.ltr
+                    : Directionality.of(context),
+                child: Text(
+                  installedVersionText(app),
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                  style: TextStyle(
+                    fontStyle: isVersionPseudo(app) ? FontStyle.italic : null,
+                    color: updateColor,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Text(
+            changesLabel(app, showChangesFn != null),
+            style: TextStyle(
+              fontStyle: FontStyle.italic,
+              color: updateColor,
+              fontSize: isDense ? 10 : 13,
+              decoration: showChangesFn == null
+                  ? TextDecoration.none
+                  : TextDecoration.underline,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (showChangesFn != null) {
+      if (highlight) {
+        content = DecoratedBox(
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(AppRadii.small),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: content,
+          ),
+        );
+      }
+      final semanticLabel = [
+        installedVersionText(app),
+        changesLabel(app, true),
+      ].where((part) => part.isNotEmpty).join(' ');
+      content = Semantics(
+        container: true,
+        button: true,
+        label: semanticLabel,
+        excludeSemantics: true,
+        onTap: showChangesFn,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(AppRadii.small),
+          onTap: showChangesFn,
+          child: content,
+        ),
+      );
+    }
+
+    // Scale down rather than overflow when the row is too short (e.g. the
+    // compact/dense app list densities) or the text is large.
+    return FittedBox(fit: BoxFit.scaleDown, child: content);
+  }
+
+  bool isVersionUpdate(App app) {
+    final installed = app.installedVersion;
+    final latest = app.latestVersion;
+    return installed != null && installed != latest;
+  }
+
+  String installedVersionText(App app) {
+    if (app.disabled) {
+      return tr('disabled');
+    }
+    final installed = app.installedVersion;
+    final latest = app.latestVersion;
+    if (isVersionUpdate(app)) {
+      return '$installed → $latest';
+    }
+    return installed ?? tr('notInstalled');
+  }
+
+  String changesLabel(App app, bool hasChangeLogFn) {
+    return app.releaseDate == null
+        ? hasChangeLogFn
+              ? tr('changes')
+              : ''
+        : _dateFmt.format(app.releaseDate!.toLocal());
   }
 }

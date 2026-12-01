@@ -5,10 +5,15 @@ import 'package:obtainium/custom_errors.dart';
 import 'package:obtainium/providers/source_provider.dart';
 
 class TelegramApp extends AppSource {
+  @override
+  String get name => tr('telegramApp');
+
   TelegramApp() {
     hosts = ['telegram.org'];
-    name = tr('telegramApp');
   }
+
+  static const String _tgChannelUrl = 'https://t.me/s/TAndroidAPK';
+  static const String _tgDownloadUrl = 'https://telegram.org/dl/android/apk';
 
   @override
   String sourceSpecificStandardizeURL(String url, {bool forSelection = false}) {
@@ -24,7 +29,7 @@ class TelegramApp extends AppSource {
   ) async {
     try {
       final Response res = await sourceRequest(
-        'https://t.me/s/TAndroidAPK',
+        _tgChannelUrl,
         additionalSettings,
       );
       if (res.statusCode == 200) {
@@ -38,10 +43,10 @@ class TelegramApp extends AppSource {
         if (version == null || version.isEmpty) {
           throw NoVersionError();
         }
-        const String apkUrl = 'https://telegram.org/dl/android/apk';
+        const String apkUrl = _tgDownloadUrl;
         return APKDetails(version, [
           MapEntry<String, String>('telegram-$version.apk', apkUrl),
-        ], AppNames('Telegram', 'Telegram'));
+        ], const AppNames('Telegram', 'Telegram'));
       } else {
         throw getObtainiumHttpError(res);
       }
