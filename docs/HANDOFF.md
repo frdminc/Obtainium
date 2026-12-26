@@ -7,7 +7,7 @@ This is a fork of [ImranR98/Obtainium](https://github.com/ImranR98/Obtainium) at
 orchestration tools like [stayturgid](https://github.com/djbclark/stayturgid) can
 manage devices without fragile UI automation.
 
-**Latest release:** `v1.6.6` (debug10) — see [GitHub Releases](https://github.com/frdminc/Obtainium/releases)
+**Latest published release:** `v1.6.6` (debug10) — see [GitHub Releases](https://github.com/frdminc/Obtainium/releases) (fork `main` is synced to upstream `v1.7.5+2363`; `debug11` release deferred)
 
 ---
 
@@ -52,7 +52,7 @@ flutter build apk --split-per-abi --flavor normal --release
 flutter build apk --flavor normal --release
 
 # Name APKs (edit APP_BUILD to next sequential number)
-APP_VERSION="1.6.5" APP_BUILD="10" DIR="build/app/outputs/flutter-apk"
+APP_VERSION="1.7.5" APP_BUILD="11" DIR="build/app/outputs/flutter-apk"
 for abi in arm64-v8a armeabi-v7a x86_64; do
   cp "$DIR/app-${abi}-normal-release.apk" \
      "$DIR/obtainium-v${APP_VERSION}-stayturgid-debug${APP_BUILD}-${abi}.apk"
@@ -61,11 +61,11 @@ cp "$DIR/app-normal-release.apk" \
    "$DIR/obtainium-v${APP_VERSION}-stayturgid-debug${APP_BUILD}-universal.apk"
 
 # Force-move tag, delete old release, create new one
-git add -A && git commit -m "..." && git push origin main
-git tag -f v1.6.5 HEAD && git push origin v1.6.5 --force
-gh release delete v1.6.5
-gh release create v1.6.5 --title "..." --notes "..." \
-  build/app/outputs/flutter-apk/obtainium-v1.6.5-stayturgid-debug10-*.apk
+git add <paths> && git commit -m "..." && git push origin main
+git tag -f v1.7.5 HEAD && git push origin v1.7.5 --force
+gh release delete v1.7.5
+gh release create v1.7.5 --title "..." --notes "..." \
+  build/app/outputs/flutter-apk/obtainium-v1.7.5-stayturgid-debug11-*.apk
 ```
 
 ### Existing releases (draft=false)
@@ -75,7 +75,7 @@ gh release create v1.6.5 --title "..." --notes "..." \
 | v1.6.3 | `v1.6.3` | `debug1` | Fleet profile system (native Activity, deep-links, docs) |
 | v1.6.4 | `v1.6.4` | `debug2` | Silent-only install, import feedback, per-app settings |
 | v1.6.5 | `v1.6.5` | `debug9` | Broadcast results, grantFirst, result file, key prefix fixes |
-| v1.6.6 | `v1.6.6` | `debug10` | Fix self-update URL to fork (djbclark/Obtainium) |
+| v1.6.6 | `v1.6.6` | `debug10` | Fix self-update URL to fork (djbclark/Obtainium, since moved to frdminc/Obtainium) |
 
 ---
 
@@ -110,7 +110,7 @@ editor.commit()
 
 3. **NOT DataStore** — The `SharedPreferencesPlugin.kt` also registers a DataStore backend (`preferencesDataStore("FlutterSharedPreferences")`), but the app's `SettingsProvider` uses the legacy path, which reads from the XML file. The native applier should NOT write to DataStore.
 
-### Deep-link actions (all in `lib/pages/home.dart` ~900 lines)
+### Deep-link actions (all in `lib/pages/home.dart` ~759 lines)
 
 | Action | Example URI | Key params |
 |--------|------------|------------|
@@ -190,9 +190,9 @@ adb shell am start \
 - **Legacy path (not DataStore):** SettingsProvider uses the legacy `SharedPreferences.getInstance()` → `LegacySharedPreferencesPlugin` → XML file. Do not try to write to DataStore/protobuf.
 - **Profile location:** Use `/data/local/tmp/` (no scoped storage restrictions). Do NOT use `/sdcard/Download/` on Android 11+.
 - **Result verification:** The native activity writes `obtainium-fleet-result.json` alongside the profile. Use `-e result_path` to override. Use `am start -W` (wait flag) to block until the activity returns its exit code.
-- **Self-update URL:** `obtainiumUrl` at `settings_provider.dart:23` was changed from `ImranR98/Obtainium` to `djbclark/Obtainium`. On first run, Obtainium auto-adds itself as a tracked app using this URL. Without this fix, self-update checks fail against upstream's incompatible APK naming.
+- **Self-update URL:** `obtainiumUrl` at `settings_provider.dart:25` was changed from `ImranR98/Obtainium` to `frdminc/Obtainium`. On first run, Obtainium auto-adds itself as a tracked app using this URL. Without this fix, self-update checks fail against upstream's incompatible APK naming.
 - **APK naming:** `obtainium-v{version}-stayturgid-debug{n}-{abi}.apk`. `debug{n}` is sequential across all versions, never reset. All releases are `draft=false`.
-- **Build toolchain:** JDK 21 required (JDK 25 fails with "25.0.3" error). NDK `29.0.14206865`. No `key.properties` — APKs are unsigned.
+- **Build toolchain:** JDK 21 required (JDK 25 fails with "25.0.3" error). NDK `28.2.13676358` (upstream default in `android/app/build.gradle.kts`). No `key.properties` — APKs are unsigned.
 
 ---
 
@@ -229,9 +229,9 @@ adb shell am start \
 | Item | Value | Note |
 |------|-------|------|
 | JDK | `/opt/homebrew/opt/openjdk@21` | JDK 25 causes Gradle failure |
-| Flutter | `3.44.5` (Homebrew) | `.flutter` submodule is present but not used |
-| NDK | `29.0.14206865` | Changed from upstream `28.2.13676358` in `build.gradle.kts` |
-| Android SDK | `/Users/djbclark/Library/Android/sdk` | Build-tools 37.0.0, platforms android-37 |
+| Flutter | `3.50.1` (Homebrew) | `pubspec.yaml` requires `>=3.44.0`; `.flutter` submodule is present but not used |
+| NDK | `28.2.13676358` | Upstream default in `android/app/build.gradle.kts`, not overridden on `main` |
+| Android SDK | `/Users/djbclark/Library/Android/sdk` | Build-tools 37.0.0, platforms `android-37.0` |
 | Signing | None | No `key.properties` in repo; APKs built unsigned |
 | Java | `openjdk version 25.0.3` (system default) | Must set `JAVA_HOME` to JDK 21 for builds |
 
@@ -268,18 +268,18 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 flutter build apk --split-per-abi --flavo
 
 | File | Lines | Role |
 |------|-------|------|
-| `android/.../FleetProfileActivity.kt` | 140 | Native entry point; reads JSON, writes result file, returns exit code |
-| `android/.../FleetProfileApplier.kt` | 245 | Kotlin singleton: alias maps, value resolution, `flutter.`-prefixed SharedPreferences writes, `toJson()` |
-| `android/.../AndroidManifest.xml` | 108 | Declares `FleetProfileActivity` with `APPLY_FLEET_PROFILE` + file/content VIEW filters |
-| `android/.../MainActivity.kt` | 119 | Share-to-deep-link bridge, markTrustedIfPrivileged (com.android.shell check), + external install method channel |
-| `android/app/build.gradle.kts` | 135 | NDK `28.2.13676358` (upstream default); no extra deps beyond `desugar_jdk_libs` |
-| `lib/pages/home.dart` | 930+ | Deep-link router: `handleUpdateLink`, `handleSettingsLink`, `handleProfileLink`, `interpretLink` (appSettings, profile, apps, update, settings) |
-| `lib/providers/fleet_profile_applier.dart` | 340 | Dart applier: async `applyMap` with `grantFirst`, `_resolveValue`, `FleetProfileResult` |
-| `lib/providers/headless_result.dart` | 90 | File + broadcast intent sender |
-| `lib/providers/settings_provider.dart` | 768 | Uses legacy `SharedPreferences.getInstance()` (NOT DataStore); all settings getters/setters. `obtainiumUrl` at line 23 changed to `frdminc/Obtainium` for self-update. |
+| `android/.../FleetProfileActivity.kt` | 147 | Native entry point; reads JSON, writes result file, returns exit code |
+| `android/.../FleetProfileApplier.kt` | 270 | Kotlin singleton: alias maps, value resolution, `flutter.`-prefixed SharedPreferences writes, `toJson()` |
+| `android/.../AndroidManifest.xml` | 138 | Declares `FleetProfileActivity` with `APPLY_FLEET_PROFILE` + file/content VIEW filters |
+| `android/.../MainActivity.kt` | 682 | Share-to-deep-link bridge, markTrustedIfPrivileged (com.android.shell check), + external install method channel |
+| `android/app/build.gradle.kts` | 145 | NDK `28.2.13676358` (upstream default); no extra deps beyond `desugar_jdk_libs` |
+| `lib/pages/home.dart` | 759 | Deep-link router: `handleUpdateLink`, `handleSettingsLink`, `handleProfileLink`, `interpretLink` (appSettings, profile, apps, update, settings) |
+| `lib/providers/fleet_profile_applier.dart` | 360 | Dart applier: async `applyMap` with `grantFirst`, `_resolveValue`, `FleetProfileResult` |
+| `lib/providers/headless_result.dart` | 81 | File + broadcast intent sender |
+| `lib/providers/settings_provider.dart` | 1100 | Uses legacy `SharedPreferences.getInstance()` (NOT DataStore); all settings getters/setters. `obtainiumUrl` at line 25 changed to `frdminc/Obtainium` for self-update. |
 | `assets/fleet_profile_default.json` | 12 | Default profile |
-| `docs/FLEET_PROFILE.md` | 270+ | Full docs including scoped storage guidance |
-| `pubspec.yaml` | 94 | Version `1.7.5+2363`; Flutter `>=3.44.0` |
+| `docs/FLEET_PROFILE.md` | 276 | Full docs including scoped storage guidance |
+| `pubspec.yaml` | 109 | Version `1.7.5+2363`; Flutter `>=3.44.0` |
 
 ---
 
@@ -294,64 +294,27 @@ browser links), not fleet-orchestration.
 
 **PR:** [#3566](https://github.com/ImranR98/Obtainium/pull/3566) (supersedes #3071)
 **Branch:** `pr/deep-link-actions`
+**State:** Submitted, rebased onto upstream `v1.7.6` (`9f0bb2c8`, head `33cd5604`), emulator-verified, awaiting maintainer review.
 
-**Files:** `lib/pages/home.dart` (~80 lines additive, no existing code changed)
+**Scope (37 files changed):** `lib/utils/deep_link_actions.dart`, `lib/pages/home.dart`, `lib/pages/settings.dart`, `lib/providers/settings_provider.dart`, `test/deep_link_actions_test.dart`, `docs/DEVELOPER_GUIDE.md`, and 31 locale files in `assets/translations/`.
 
-**What to submit:**
-- `handleUpdateLink` (±45 lines): `obtainium://update/all?autoInstall=true&headless=true`
-  with params `appId`, `forceAll`, `autoInstall`, `headless`/`exit`, `silentOnly`
-- `handleSettingsLink` (±35 lines): `obtainium://settings/installer?mode=shizuku`,
-  `obtainium://settings/background?enabled=true&wifiOnly=true`,
-  `obtainium://settings/updates?interval=720&checkOnStart=true`
-- `maybeExit(Uri uri)` helper (±8 lines): reads `headless`/`exit` param, calls
-  `SystemNavigator.pop()` after 500ms delay to give snackbar time to render
-- New `else if` branches in `interpretLink()` for `action == 'update'` and
-  `action == 'settings'`
-
-**What to strip before submitting:**
-- Remove `fleet_profile_applier.dart` import (fork-only)
-- Remove `headless_result.dart` import (fork-only)
-- Simplify `maybeExit` to just take `Uri uri` — strip `action`/`success`/`message`/`count`
-  named params since `HeadlessResult.write()` doesn't exist in upstream
-- Remove `maybeExit` calls with extra params; replace with simple `maybeExit(uri)`
-- Keep `_filterSilent` helper — uses `canInstallSilentlyInBackground` which is
-  an upstream method on AppsProvider
-
-**Code review notes:**
-- `silentOnly` param defaults to off; backward-compatible
-- `autoInstall` defaults to true when path is `/all` or `/update`, false otherwise
-- `forceAll` defaults to true (string comparison against "false")
-- `headless` defaults to true for `/all` path unless explicitly set to `"false"`
-- `_filterSilent` uses `Future.wait` — O(n) concurrent checks, fine for typical sizes
-- `appNavigatorKey.currentContext` captured before `unawaited` — safe
-- Duplicated logic refactored into single flow in commit `6212825`
+**Summary of changes:**
+- Strict parsing in `lib/utils/deep_link_actions.dart` (`parseDeepLinkUpdate`, `parseDeepLinkSettings`, `parseDeepLinkBool`, `parseDeepLinkUpdateInterval`, `parseDeepLinkBgGuardMode`): booleans accept only `true`/`false`, `interval` accepts only `0` or `15..43200`, unknown guard modes and empty settings sections fail with `invalidInput`, and unknown paths fail with `unknown`.
+- Update links (`obtainium://update/all`, alias `/update`, or `appId=a,b`) intersect `findAppIdsWithPendingUpdates(installedOnly: true)` via `resolveDeepLinkInstallIds`, preserve partial updates from `CheckUpdatesException`, support `silentOnly`/`silent`, and await `downloadAndInstallLatestApps` before optional exit.
+- Settings links (`obtainium://settings/installer` / `/installmethod`, `/background`, `/updates`) verify Shizuku/root permission before switching `installerMode` and leave the mode unchanged on failure.
+- Confirmation dialog (`confirmLinkChange`) renders a localized bullet summary of the requested changes (including whether Obtainium will close) above the raw URI; off-by-default `runLinkActionsWithoutAsking` skips the prompt for automation apps; unconfirmed check-only links ignore `headless`/`exit` via `deepLinkShouldExit`.
+- Fork-only `fleet_profile_applier.dart` and `headless_result.dart` imports were excluded so `maybeExit(uri, confirmed: ...)` stays upstream-minimal.
 
 ### PR 2 (resubmitted): Auto-confirm import gated by trusted caller
 
 **PR:** [#3567](https://github.com/ImranR98/Obtainium/pull/3567) (supersedes #3073)
 **Branch:** `pr/confirm-import-trusted`
 **Depends on:** [#3566](https://github.com/ImranR98/Obtainium/pull/3566) (supersedes #3071)
+**State:** Submitted, rebased on `#3566`, awaiting maintainer review.
 
-Replaces the withdrawn #3072 and stale #3073. `confirm=true` only takes effect
-when the intent came from ADB shell (`adb shell am start` on Android 11+ / API 30+),
-verified via `Activity.referrer` matching `android-app://com.android.shell` with no
-`EXTRA_REFERRER` / `EXTRA_REFERRER_NAME` extras (both app/browser referrers and
-`null` referrers are rejected, and any incoming `confirmedBy` query parameter is
-stripped first). When privileged, `MainActivity.kt` appends `confirmedBy=system`
-to the URI — Dart checks for this marker.
+**Files:** `android/app/src/main/kotlin/dev/imranr/obtainium/MainActivity.kt` and `lib/pages/home.dart`.
 
-**Files:** `lib/pages/home.dart` (~8 lines)
-
-**What to submit:**
-- Guard around the existing `showDialog` call in the `app`/`apps` action:
-  `if (!autoConfirm) { if (await showDialog(...) == null) return; }`
-- Read `importHeadless` from URI params for optional exit after import
-
-**Code review notes:**
-- `confirm=true` is opt-in — no behavior change for manual users
-- Depends on PR 1's `maybeExit` for the exit path. If submitted independently,
-  inline the exit: `await Future.delayed(500ms); SystemNavigator.pop();`
-- Guard pattern uses early return from `showDialog` cancel — clean, idiomatic
+Replaces the withdrawn #3072 and stale #3073. `markTrustedIfPrivileged()` strips any incoming `confirmedBy` query parameter from all `obtainium://` URIs (matching case-insensitively with percent-decoded keys), rejects intents carrying `EXTRA_REFERRER` / `EXTRA_REFERRER_NAME` or `null` referrers, and scopes `confirmedBy=system` injection strictly to `obtainium://app` and `obtainium://apps` intents whose ActivityManager-verified `Activity.referrer` is `android-app://com.android.shell` (`adb shell am start` on Android 11+ / API 30+). The Dart side honors `confirm=true` (skipping the import dialog and overwrite warning) only when `confirmedBy=system` is present, and uses `#3566`'s `maybeExit(uri, confirmed: true)` when `headless`/`exit` is set.
 
 ### PR 3: Dropped — NDK version change
 
